@@ -1,7 +1,7 @@
 [Setup]
 AppId=doen444
 AppName=doen444
-AppVersion=1.1.0
+AppVersion=1.2.0
 AppPublisher=Pouria444r
 DefaultDirName={localappdata}\Programs\doen444
 PrivilegesRequired=lowest
@@ -19,4 +19,5 @@ Source: "logo.ico"; DestDir: "{app}"
 Name: "{autoprograms}\doen444"; Filename: "{app}\doen444.exe"; IconFilename: "{app}\logo.ico"
 [Run]
 Filename: "{app}\doen444.exe"; Description: "Launch doen444"; Flags: nowait postinstall skipifsilent
+
 

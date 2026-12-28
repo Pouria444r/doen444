@@ -1,9 +1,13 @@
 #![windows_subsystem = "windows"]
+mod glass;
+mod inspect;
 mod network;
+mod review;
 use std::io::Write;
 use std::os::windows::{fs::MetadataExt, process::CommandExt};
 use std::process::Stdio;
 use std::sync::Mutex;
+static PLAN: Mutex<Option<Result<review::Plan, String>>> = Mutex::new(None);
 static RESULTS: Mutex<Vec<(bool, String)>> = Mutex::new(Vec::new());
 static CANCEL: AtomicBool = AtomicBool::new(false);
 static mut TOTAL: usize = 0;
@@ -14,6 +18,10 @@ static mut PROGRESS: H = 0;
 static mut STOP: H = 0;
 static mut COUNT: H = 0;
 static mut ACCENT: H = 0;
+
+static mut HEADER: H = 0;
+static mut TITLE: H = 0;
+static mut ICON: H = 0;
 fn valid_url(url: &str) -> bool {
     let Some(rest) = url
         .strip_prefix("https://")
@@ -141,16 +149,7 @@ fn category(n: &str) -> &'static str {
         _ => "Other",
     }
 }
-fn download(url: String, dir: &Path, ip: Option<IpAddr>) -> Result<(), Box<dyn std::error::Error>> {
-    if !valid_url(&url) || !safe_folder(dir) {
-        return Err("Invalid URL or destination".into());
-    }
-    let n = name(&url);
-    let folder = dir.join(category(&n));
-    fs::create_dir_all(&folder)?;
-    if !safe_folder(&folder) {
-        return Err("Unsafe destination".into());
-    }
+fn transfer(ip: Option<IpAddr>) -> std::process::Command {
     let mut cmd = std::process::Command::new(system("curl.exe"));
     cmd.env_remove("SSLKEYLOGFILE")
         .env_remove("CURL_CA_BUNDLE")
@@ -160,7 +159,6 @@ fn download(url: String, dir: &Path, ip: Option<IpAddr>) -> Result<(), Box<dyn s
     cmd.creation_flags(0x08000000).args([
         "-q",
         "--globoff",
-        "--fail",
         "--silent",
         "--show-error",
         "--proto",
@@ -180,10 +178,33 @@ fn download(url: String, dir: &Path, ip: Option<IpAddr>) -> Result<(), Box<dyn s
     if let Some(ip) = ip {
         cmd.args(["--interface", &ip.to_string()]);
     }
+    cmd
+}
+fn download(
+    url: String,
+    dir: &Path,
+    ip: Option<IpAddr>,
+    size: Option<u64>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if !valid_url(&url) || !safe_folder(dir) {
+        return Err("Invalid URL or destination".into());
+    }
+    let n = name(&url);
+    let folder = dir.join(category(&n));
+    fs::create_dir_all(&folder)?;
+    if !safe_folder(&folder) {
+        return Err("Unsafe destination".into());
+    }
+    let mut cmd = transfer(ip);
+    cmd.arg("--fail");
+    if let Some(n) = size {
+        cmd.args(["--max-filesize", &n.to_string()]);
+    }
+    static SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let tmp = folder.join(format!(
         ".doen444-{}-{}.part",
         std::process::id(),
-        std::thread::current().name().unwrap_or("worker")
+        SERIAL.fetch_add(1, Ordering::Relaxed)
     ));
     let f = fs::File::create_new(&tmp)?;
     let result = (|| -> std::io::Result<()> {
@@ -206,8 +227,18 @@ fn download(url: String, dir: &Path, ip: Option<IpAddr>) -> Result<(), Box<dyn s
         };
         sent?;
         drop(f);
+        if status.code() == Some(63) {
+            return Err(std::io::Error::other("File exceeds reviewed size"));
+        }
         if !status.success() {
             return Err(std::io::Error::other("Transfer failed"));
+        }
+        if size.is_some_and(|n| fs::metadata(&tmp).map(|m| m.len()).ok() != Some(n)) {
+            return Err(std::io::Error::other("File size changed"));
+        }
+        inspect::inspect(&tmp, &n).map_err(std::io::Error::other)?;
+        if CANCEL.load(Ordering::Acquire) {
+            return Err(std::io::Error::other("Cancelled"));
         }
         let mut zone = tmp.as_os_str().to_os_string();
         zone.push(":Zone.Identifier");
@@ -261,8 +292,19 @@ struct Class {
 }
 #[link(name = "user32")]
 extern "system" {
+    fn DrawIconEx(
+        dc: H,
+        x: i32,
+        y: i32,
+        icon: H,
+        w: i32,
+        h: i32,
+        step: u32,
+        brush: H,
+        flags: u32,
+    ) -> i32;
     fn MessageBoxW(h: H, t: *const u16, c: *const u16, f: u32) -> i32;
-    fn FillRect(h: H, r: *const Rect, b: H) -> i32;
+
     fn DrawTextW(h: H, s: *const u16, n: i32, r: *mut Rect, f: u32) -> i32;
     fn DrawFocusRect(h: H, r: *const Rect) -> i32;
 
@@ -305,6 +347,7 @@ extern "system" {
 }
 #[link(name = "gdi32")]
 extern "system" {
+    fn GetStockObject(i: i32) -> H;
     fn SelectObject(h: H, o: H) -> H;
     fn CreateSolidBrush(c: u32) -> H;
     fn CreateFontW(
@@ -427,17 +470,6 @@ unsafe fn start(h: H) {
         );
         return;
     }
-    if jobs.iter().any(|s| s.starts_with("http://"))
-        && MessageBoxW(
-            h,
-            wide("Some links use unencrypted HTTP. Continue only if you trust the source.")
-                .as_ptr(),
-            wide("doen444").as_ptr(),
-            0x134,
-        ) != 6
-    {
-        return;
-    }
     let idx = SendMessageW(NET, 0x147, 0, 0);
     let ip = if idx > 0 {
         IPS.lock().unwrap().get((idx - 1) as usize).copied()
@@ -449,6 +481,40 @@ unsafe fn start(h: H) {
         return;
     }
     BUSY.store(true, Ordering::SeqCst);
+    CANCEL.store(false, Ordering::Release);
+    EnableWindow(START, 0);
+    EnableWindow(STOP, 1);
+    EnableWindow(LINKS, 0);
+    EnableWindow(DIR, 0);
+    EnableWindow(NET, 0);
+    set(LOG, "");
+    set(STATUS, "Checking links, destination and file sizes…");
+    SendMessageW(PROGRESS, 0x402, 0, 0);
+    if std::thread::Builder::new()
+        .spawn(move || {
+            let result = review::review(jobs, dir, ip);
+            *PLAN.lock().unwrap() = Some(result);
+            PostMessageW(h, 0x8003, 0, 0);
+        })
+        .is_err()
+    {
+        reset("Could not start review");
+    }
+}
+unsafe fn reset(status: &str) {
+    BUSY.store(false, Ordering::Release);
+    EnableWindow(START, 1);
+    EnableWindow(STOP, 0);
+    EnableWindow(LINKS, 1);
+    EnableWindow(DIR, 1);
+    EnableWindow(NET, 1);
+    set(START, "Review downloads");
+    set(STATUS, status);
+}
+unsafe fn launch(h: H, plan: review::Plan) {
+    let review::Plan { jobs, dir, ip, .. } = plan;
+    set(START, "Downloading…");
+    EnableWindow(START, 0);
     CANCEL.store(false, Ordering::Release);
     TOTAL = jobs.len();
     FINISHED = 0;
@@ -477,20 +543,24 @@ unsafe fn start(h: H) {
                         break;
                     }
                     let next = q.lock().unwrap().next();
-                    let Some(url) = next else { break };
+                    let Some(review::Job { url, size }) = next else {
+                        break;
+                    };
                     let n = name(&url);
-                    let success = download(url, &dir, ip).is_ok();
+                    let result = download(url, &dir, ip, size);
+                    let success = result.is_ok();
                     let msg = format!(
-                        "{}      {}      {}\r\n",
+                        "{}      {}      {}    {}\r\n",
                         if success {
                             "Saved"
                         } else if CANCEL.load(Ordering::Acquire) {
                             "Stopped"
                         } else {
-                            "Failed"
+                            "Blocked"
                         },
                         category(&n),
-                        n
+                        n,
+                        result.err().map(|e| e.to_string()).unwrap_or_default()
                     );
                     RESULTS.lock().unwrap().push((success, msg));
                     PostMessageW(h, 0x8001, 0, 0);
@@ -516,16 +586,30 @@ unsafe fn links() -> Vec<String> {
 unsafe extern "system" fn window(h: H, m: u32, w: usize, l: H) -> H {
     static mut DONE: u32 = 0;
     match m {
-        0x2b if w == 1 && l != 0 => {
+        0x2b if l != 0 => {
             let item = &mut *(l as *mut DrawItem);
             let disabled = item.state & 4 != 0;
-            FillRect(item.dc, &item.rect, if disabled { BG } else { ACCENT });
+            if w == 7 {
+                DrawIconEx(item.dc, 0, 0, ICON, 40, 40, 0, 0, 3);
+                return 1;
+            }
+            let primary = w == 1 && !disabled;
+            glass::button(item.dc, &item.rect, if primary { ACCENT } else { BG });
             SetBkMode(item.dc, 1);
-            SetTextColor(item.dc, if disabled { 0x756960 } else { 0xffffff });
+            SetTextColor(
+                item.dc,
+                if primary {
+                    0xffffff
+                } else if disabled {
+                    0x756960
+                } else {
+                    0x302143
+                },
+            );
             let prev = SelectObject(item.dc, FONT);
             DrawTextW(
                 item.dc,
-                wide("Download all").as_ptr(),
+                wide(&read(item.window)).as_ptr(),
                 -1,
                 &mut item.rect,
                 0x25,
@@ -536,20 +620,56 @@ unsafe extern "system" fn window(h: H, m: u32, w: usize, l: H) -> H {
             }
             return 1;
         }
+        0x14 => {
+            glass::paint(h, w as H);
+            return 1;
+        }
         0x138 => {
             SetBkMode(w as H, 1);
-            SetTextColor(w as H, 0x563223);
-            return BG;
+            SetTextColor(w as H, 0x302143);
+            return if l == TITLE {
+                HEADER
+            } else {
+                GetStockObject(5)
+            };
         }
         0x133 => {
-            SetTextColor(w as H, 0x473128);
+            SetTextColor(w as H, 0x342441);
         }
         0x111 => match w & 65535 {
+            1 if BUSY.load(Ordering::Acquire) => {
+                let plan = PLAN.lock().unwrap().take();
+                if let Some(Ok(plan)) = plan {
+                    let unknown = plan.jobs.iter().filter(|j| j.size.is_none()).count();
+                    let http = plan
+                        .jobs
+                        .iter()
+                        .filter(|j| j.url.starts_with("http://"))
+                        .count();
+                    let prompt=format!("Download {} files to {}?\n\nUnknown sizes: {unknown}\nUnencrypted links: {http}",plan.jobs.len(),plan.dir.display());
+                    if MessageBoxW(
+                        h,
+                        wide(&prompt).as_ptr(),
+                        wide("Confirm downloads").as_ptr(),
+                        0x124,
+                    ) == 6
+                    {
+                        DONE = 0;
+                        launch(h, plan);
+                    } else {
+                        reset("Download cancelled");
+                    }
+                }
+            }
             1 if !BUSY.load(Ordering::SeqCst) => {
                 DONE = 0;
                 start(h)
             }
             4 if BUSY.load(Ordering::Acquire) => {
+                if PLAN.lock().unwrap().take().is_some() {
+                    reset("Review cancelled");
+                    return 0;
+                }
                 CANCEL.store(true, Ordering::Release);
                 EnableWindow(STOP, 0);
                 set(STATUS, "Stopping downloads…");
@@ -590,13 +710,34 @@ unsafe extern "system" fn window(h: H, m: u32, w: usize, l: H) -> H {
             3 if !BUSY.load(Ordering::Acquire) => refresh(),
             _ => (),
         },
+        0x8003 => {
+            let mut pending = PLAN.lock().unwrap();
+            if CANCEL.load(Ordering::Acquire) {
+                pending.take();
+                reset("Review cancelled");
+            } else if let Some(result) = pending.as_ref() {
+                match result {
+                    Ok(plan) => {
+                        set(LOG, &plan.report);
+                        set(STATUS, "Review the details below, then confirm to start.");
+                        set(START, "Confirm download");
+                        EnableWindow(START, 1);
+                    }
+                    Err(reason) => {
+                        set(LOG, reason);
+                        pending.take();
+                        reset("Review failed");
+                    }
+                }
+            }
+        }
         0x8001 => {
             let Some((success, msg)) = RESULTS.lock().unwrap().pop() else {
                 return 0;
             };
             FINISHED += 1;
             if !success {
-                FAILED += 1
+                FAILED += 1;
             }
             SendMessageW(PROGRESS, 0x402, FINISHED, 0);
             set(
@@ -616,12 +757,8 @@ unsafe extern "system" fn window(h: H, m: u32, w: usize, l: H) -> H {
         0x8002 => {
             DONE += 1;
             if DONE == 4 && BUSY.load(Ordering::SeqCst) {
-                BUSY.store(false, Ordering::SeqCst);
-                EnableWindow(START, 1);
-                EnableWindow(STOP, 0);
-                EnableWindow(LINKS, 1);
-                EnableWindow(DIR, 1);
-                EnableWindow(NET, 1);
+                reset("Complete");
+
                 set(
                     STATUS,
                     &format!(
@@ -635,6 +772,9 @@ unsafe extern "system" fn window(h: H, m: u32, w: usize, l: H) -> H {
                         FAILED as usize
                     ),
                 );
+                if FAILED > 0 && !CANCEL.load(Ordering::Acquire) {
+                    MessageBoxW(h,wide("One or more files were blocked or failed. Check the results for details.").as_ptr(),wide("Download warning").as_ptr(),0x30);
+                }
             }
         }
         0x10 if BUSY.load(Ordering::SeqCst) => {
@@ -662,8 +802,10 @@ fn main() {
         CoInitialize(0);
         let instance = GetModuleHandleW(0);
         let class = wide("doen444");
-        BG = CreateSolidBrush(0xfaf8f5);
-        ACCENT = CreateSolidBrush(0x827600);
+        BG = CreateSolidBrush(0xd0e5ff);
+
+        HEADER = CreateSolidBrush(0xc9e1ff);
+        ACCENT = CreateSolidBrush(0x3046c2);
         let data = &include_bytes!("../logo.ico")[22..];
         let icon =
             CreateIconFromResourceEx(data.as_ptr(), data.len() as u32, 1, 0x30000, 40, 40, 0);
@@ -686,7 +828,7 @@ fn main() {
             0x80000000u32 as i32,
             0,
             760,
-            713,
+            755,
             0,
             0,
             instance,
@@ -695,6 +837,7 @@ fn main() {
         if h == 0 {
             return;
         }
+        glass::apply(h);
         let font = |size, weight| {
             CreateFontW(
                 -size,
@@ -714,21 +857,21 @@ fn main() {
             )
         };
         FONT = font(30, 700);
-        let logo = control(h, "STATIC", "", 0, 28, 21, 40, 40, 3);
-        SendMessageW(logo, 0x170, 1, icon);
-        control(h, "STATIC", "doen444", 0, 80, 16, 280, 48, 0);
+        ICON = icon;
+        control(h, "STATIC", "", 7, 28, 21, 40, 40, 0xd);
+        TITLE = control(h, "STATIC", "doen444", 0, 80, 16, 165, 42, 0);
         FONT = font(16, 600);
         COUNT = control(h, "STATIC", "0 unique links", 0, 408, 80, 172, 26, 2);
-        control(h, "BUTTON", "Clear", 5, 594, 73, 120, 31, 0x10000);
+        control(h, "BUTTON", "Clear", 5, 594, 73, 120, 31, 0x1000b);
         control(h, "STATIC", "Paste download links", 0, 28, 78, 370, 27, 0);
         FONT = font(16, 400);
-        LINKS = control(h, "EDIT", "", 6, 28, 109, 686, 127, 0x913044);
+        LINKS = control(h, "EDIT", "", 6, 28, 109, 686, 127, 0x903044);
         SendMessageW(LINKS, 0xc5, 262144, 0);
         SendMessageW(LINKS, 0xd3, 3, 0x00090009);
         FONT = font(16, 600);
         control(h, "STATIC", "Network connection", 0, 28, 252, 400, 24, 0);
         NET = control(h, "COMBOBOX", "", 0, 28, 282, 550, 230, 0x210003);
-        control(h, "BUTTON", "Refresh", 3, 590, 281, 124, 32, 0x10000);
+        control(h, "BUTTON", "Refresh", 3, 590, 281, 124, 32, 0x1000b);
         control(h, "STATIC", "Save to", 0, 28, 330, 330, 24, 0);
         let dir = Path::new(&std::env::var_os("USERPROFILE").unwrap()).join("Downloads");
         DIR = control(
@@ -742,29 +885,42 @@ fn main() {
             32,
             0x810080,
         );
-        control(h, "BUTTON", "Browse…", 2, 590, 359, 124, 34, 0x10000);
-        START = control(h, "BUTTON", "Download all", 1, 28, 411, 550, 43, 0x1000b);
-        STOP = control(h, "BUTTON", "Stop", 4, 590, 411, 124, 43, 0x10000);
+        control(h, "BUTTON", "Browse…", 2, 590, 359, 124, 34, 0x1000b);
+        START = control(
+            h,
+            "BUTTON",
+            "Review downloads",
+            1,
+            28,
+            411,
+            550,
+            43,
+            0x1000b,
+        );
+        STOP = control(h, "BUTTON", "Stop", 4, 590, 411, 124, 43, 0x1000b);
         EnableWindow(STOP, 0);
         STATUS = control(h, "STATIC", "Ready", 0, 28, 477, 686, 25, 0);
         PROGRESS = control(h, "msctls_progress32", "", 0, 28, 507, 686, 9, 1);
-        SendMessageW(PROGRESS, 0x409, 0, 0x827600);
+        SendMessageW(PROGRESS, 0x409, 0, 0x3046c2);
         FONT = font(16, 400);
         LOG = control(
             h,
             "EDIT",
-            "Files are grouped by type in your selected folder.",
+            "Review the source, destination and size before downloading.",
             0,
             28,
             534,
             686,
-            112,
+            145,
             0x902844,
         );
+        SendMessageW(LOG, 0xc5, 1048576, 0);
+        SendMessageW(LOG, 0xd3, 3, 0x00090009);
         refresh();
         #[cfg(test)]
         {
             assert_ne!(PROGRESS as H, 0);
+            assert_eq!(read(START), "Review downloads");
             assert_ne!(LINKS as H, 0);
             assert_ne!(icon, 0);
             set(
@@ -778,6 +934,23 @@ fn main() {
             SendMessageW(h, 0x111, 5, 0);
             assert_eq!(read(LINKS), "");
             assert_eq!(read(COUNT), "0 unique links");
+            BUSY.store(true, Ordering::Release);
+            *PLAN.lock().unwrap() = Some(Ok(review::Plan {
+                jobs: vec![],
+                dir: std::env::current_dir().unwrap(),
+                ip: None,
+                report: "Ready for review".into(),
+            }));
+            SendMessageW(h, 0x8003, 0, 0);
+            assert_eq!(read(START), "Confirm download");
+            assert_eq!(read(LOG), "Ready for review");
+            SendMessageW(h, 0x111, 4, 0);
+            assert_eq!(read(START), "Review downloads");
+            assert!(!BUSY.load(Ordering::Acquire));
+            set(LOG, "Files are grouped by type in your selected folder.");
+            set(STATUS, "Ready");
+            assert!(!read(DIR).is_empty());
+            assert!(!read(NET).is_empty());
             PostMessageW(h, 0x10, 0, 0);
         }
         let mut msg = [0usize; 8];
@@ -815,6 +988,43 @@ mod tests {
         assert_eq!(name("https://site/CON.pdf"), "file_CON.pdf");
     }
     #[test]
+    fn review_and_block() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let dir = std::env::current_dir()
+            .unwrap()
+            .join(format!("review-test-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let server = std::thread::spawn(move || {
+            for (method, body) in [("HEAD", ""), ("GET", "MZhidden"), ("GET", "1234567")] {
+                let mut socket = listener.accept().unwrap().0;
+                let mut request = [0; 1024];
+                let count = socket.read(&mut request).unwrap();
+                assert!(request[..count].starts_with(method.as_bytes()));
+                let len = if body.is_empty() { 8 } else { body.len() };
+                write!(
+                    socket,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n{body}"
+                )
+                .unwrap();
+            }
+        });
+        let url = format!("http://{addr}/photo.jpg?secret=value");
+        let plan = review::review(vec![url.clone()], dir.clone(), Some(addr.ip())).unwrap();
+        assert_eq!(plan.jobs[0].size, Some(8));
+        assert!(!plan.report.contains("secret"));
+        assert!(!dir.join("Images").exists());
+        for expected in ["Executable content", "File size changed"] {
+            let error = download(url.clone(), &dir, Some(addr.ip()), Some(8)).unwrap_err();
+            assert_eq!(error.to_string(), expected);
+            assert_eq!(fs::read_dir(dir.join("Images")).unwrap().count(), 0);
+        }
+        server.join().unwrap();
+        fs::remove_dir(dir.join("Images")).unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
+    #[test]
     fn batch() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
@@ -829,7 +1039,7 @@ mod tests {
                 let mut buf = [0; 1024];
                 s.read(&mut buf).unwrap();
                 s.write_all(
-                    b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\ntest",
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\nConnection: close\r\n\r\n%PDF-1.7",
                 )
                 .unwrap();
             }
@@ -844,6 +1054,7 @@ mod tests {
                             format!("http://{addr}/file.pdf?i={i}"),
                             dir,
                             Some(addr.ip()),
+                            Some(8),
                         )
                         .unwrap()
                     })
@@ -853,7 +1064,7 @@ mod tests {
         server.join().unwrap();
         for name in ["file.pdf", "1_file.pdf"] {
             let path = dir.join("Documents").join(name);
-            assert_eq!(fs::read(&path).unwrap(), b"test");
+            assert_eq!(fs::read(&path).unwrap(), b"%PDF-1.7");
             let mut zone = path.as_os_str().to_os_string();
             zone.push(":Zone.Identifier");
             assert!(fs::read_to_string(zone).unwrap().contains("ZoneId=3"));
