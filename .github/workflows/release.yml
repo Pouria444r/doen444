@@ -14,6 +14,9 @@ jobs:
       - run: |
           & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" setup.iss
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          gh release view $env:GITHUB_REF_NAME 2>$null
+          if ($LASTEXITCODE -eq 0) { exit 0 }
           gh release create $env:GITHUB_REF_NAME Output/doen444-Setup.exe --verify-tag --generate-notes
         env:
           GH_TOKEN: ${{ github.token }}
+
