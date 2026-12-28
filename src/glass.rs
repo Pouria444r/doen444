@@ -10,7 +10,7 @@ extern "system" {
 }
 #[link(name = "gdi32")]
 extern "system" {
-    fn DeleteObject(h: H) -> i32;
+
     fn RoundRect(h: H, x: i32, y: i32, w: i32, b: i32, rx: i32, ry: i32) -> i32;
     fn GetStockObject(i: i32) -> H;
 }
@@ -56,6 +56,47 @@ pub unsafe fn button(dc: H, r: &Rect, brush: H) {
     SelectObject(dc, pen);
     SelectObject(dc, old);
 }
+#[link(name = "gdi32")]
+extern "system" {
+    fn CreateRoundRectRgn(x: i32, y: i32, right: i32, bottom: i32, w: i32, h: i32) -> H;
+    fn SelectClipRgn(dc: H, region: H) -> i32;
+    fn CreateCompatibleDC(dc: H) -> H;
+    fn CreateCompatibleBitmap(dc: H, w: i32, h: i32) -> H;
+    fn DeleteDC(dc: H) -> i32;
+    fn DeleteObject(o: H) -> i32;
+    fn SaveDC(dc: H) -> i32;
+    fn RestoreDC(dc: H, id: i32) -> i32;
+}
+#[link(name = "msimg32")]
+extern "system" {
+    fn AlphaBlend(
+        dc: H,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        src: H,
+        sx: i32,
+        sy: i32,
+        sw: i32,
+        sh: i32,
+        blend: u32,
+    ) -> i32;
+}
+fn point(x: i32, y: i32, color: u32) -> Vertex {
+    Vertex {
+        x,
+        y,
+        r: ((color >> 16) as u16) << 8,
+        g: ((color >> 8) as u16) << 8,
+        b: (color as u16) << 8,
+        a: 0,
+    }
+}
+unsafe fn gradient(dc: H, w: i32, h: i32, top: u32, bottom: u32) {
+    let points = [point(0, 0, top), point(w, h, bottom)];
+    GradientFill(dc, points.as_ptr(), 2, [0, 1].as_ptr(), 1, 1);
+}
 pub unsafe fn paint(h: H, dc: H) {
     let mut r = Rect {
         left: 0,
@@ -65,67 +106,36 @@ pub unsafe fn paint(h: H, dc: H) {
     };
     GetClientRect(h, &mut r);
     let points = [
-        Vertex {
-            x: 0,
-            y: 0,
-            r: 0xff00,
-            g: 0xe100,
-            b: 0xc900,
-            a: 0,
-        },
-        Vertex {
-            x: r.right,
-            y: r.bottom,
-            r: 0xff00,
-            g: 0xf100,
-            b: 0xe500,
-            a: 0,
-        },
+        point(0, 0, 0xffd18c),
+        point(r.right, 0, 0xff9876),
+        point(0, r.bottom, 0xf6a383),
+        point(r.right, r.bottom, 0xffdfb7),
+        point(r.right / 2, r.bottom / 2, 0xffeed9),
     ];
-    GradientFill(dc, points.as_ptr(), 2, [0, 1].as_ptr(), 1, 1);
-    let border = CreateSolidBrush(0xffffff);
-    let panel = CreateSolidBrush(0xf4f8ff);
-    for (top, bottom) in [(68, 244), (250, 401), (465, 694)] {
-        button(
-            dc,
-            &Rect {
-                left: 15,
-                top,
-                right: 728,
-                bottom,
-            },
-            border,
-        );
-        button(
-            dc,
-            &Rect {
-                left: 16,
-                top: top + 1,
-                right: 727,
-                bottom: bottom - 1,
-            },
-            panel,
-        );
-        let highlight = [
-            Vertex {
-                x: 28,
-                y: top + 2,
-                r: 0xff00,
-                g: 0xff00,
-                b: 0xff00,
-                a: 0,
-            },
-            Vertex {
-                x: 714,
-                y: bottom - 2,
-                r: 0xff00,
-                g: 0xf800,
-                b: 0xf400,
-                a: 0,
-            },
-        ];
-        GradientFill(dc, highlight.as_ptr(), 2, [0, 1].as_ptr(), 1, 1);
+    let triangles = [0, 1, 4, 1, 3, 4, 3, 2, 4, 2, 0, 4];
+    GradientFill(dc, points.as_ptr(), 5, triangles.as_ptr(), 4, 2);
+}
+pub unsafe fn panel(dc: H, r: Rect, opacity: u32) {
+    let w = r.right - r.left;
+    let h = r.bottom - r.top;
+    let buffer = CreateCompatibleDC(dc);
+    let bitmap = CreateCompatibleBitmap(dc, w, h);
+    let old = SelectObject(buffer, bitmap);
+    gradient(buffer, w, h, 0xffffff, 0xfff0e5);
+    let saved = SaveDC(dc);
+    let region = CreateRoundRectRgn(r.left, r.top, r.right, r.bottom, 32, 32);
+    if saved != 0 && region != 0 {
+        SelectClipRgn(dc, region);
+        AlphaBlend(dc, r.left, r.top, w, h, buffer, 0, 0, w, h, opacity << 16);
+        RestoreDC(dc, saved);
     }
-    DeleteObject(panel);
-    DeleteObject(border);
+    DeleteObject(region);
+    SelectObject(buffer, old);
+    DeleteObject(bitmap);
+    DeleteDC(buffer);
+    let brush = SelectObject(dc, GetStockObject(5));
+    let pen = SelectObject(dc, GetStockObject(6));
+    RoundRect(dc, r.left, r.top, r.right, r.bottom, 32, 32);
+    SelectObject(dc, pen);
+    SelectObject(dc, brush);
 }

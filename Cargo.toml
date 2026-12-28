@@ -1,9 +1,7 @@
 [package]
 name="doen444"
-version="1.2.0"
+version="1.3.0"
 edition="2021"
 [profile.release]
 strip=true
 opt-level="s"
-
-

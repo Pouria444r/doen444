@@ -1,6 +1,7 @@
 use super::*;
 pub struct Job {
     pub url: String,
+    pub keep_both: bool,
     pub size: Option<u64>,
 }
 pub struct Plan {
@@ -13,7 +14,7 @@ pub struct Plan {
 extern "system" {
     fn GetDiskFreeSpaceExW(path: *const u16, free: *mut u64, total: usize, unused: usize) -> i32;
 }
-fn size_label(n: u64) -> String {
+pub fn size_label(n: u64) -> String {
     if n < 1024 {
         return format!("{n} B");
     }
@@ -100,15 +101,33 @@ pub fn review(
     );
     let mut total = 0u64;
     let mut unknown = 0;
-    for url in urls {
+    for url in &urls {
+        let folder = dir.join(category(&name(url)));
+        if folder.exists() && !safe_folder(&folder) {
+            return Err(format!("Unsafe destination: {}", folder.display()));
+        }
+    }
+    let pending = Mutex::new(urls.iter().enumerate());
+    let mut results = vec![None; urls.len()];
+    let output = Mutex::new(&mut results);
+    std::thread::scope(|scope| {
+        for _ in 0..urls.len().min(4) {
+            scope.spawn(|| {
+                while !CANCEL.load(Ordering::Acquire) {
+                    let Some((index, url)) = pending.lock().unwrap().next() else {
+                        break;
+                    };
+                    let result = probe(url, ip);
+                    output.lock().unwrap()[index] = Some(result);
+                }
+            });
+        }
+    });
+    for (url, result) in urls.into_iter().zip(results) {
         if CANCEL.load(Ordering::Acquire) {
             return Err("Review cancelled".into());
         }
         let n = name(&url);
-        let folder = dir.join(category(&n));
-        if folder.exists() && !safe_folder(&folder) {
-            return Err(format!("Unsafe destination: {}", folder.display()));
-        }
         let source = url
             .split_once("://")
             .unwrap()
@@ -121,7 +140,7 @@ pub fn review(
         } else {
             "HTTP • unencrypted"
         };
-        match probe(&url, ip) {
+        match result.ok_or("Review cancelled")? {
             Ok(size) => {
                 let label = if let Some(n) = size {
                     total = total.saturating_add(n);
@@ -134,7 +153,11 @@ pub fn review(
                     "{label}    {protocol}    {source}\r\n{}\\{n}\r\n\r\n",
                     category(&n)
                 ));
-                jobs.push(Job { url, size });
+                jobs.push(Job {
+                    url,
+                    size,
+                    keep_both: false,
+                });
             }
             Err(error) => {
                 report.push_str(&format!("Skipped    {source}    {error}\r\n{n}\r\n\r\n"))
