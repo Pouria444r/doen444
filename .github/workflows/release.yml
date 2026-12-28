@@ -1,0 +1,19 @@
+name: Windows release
+on:
+  push:
+    tags: ['v*']
+permissions:
+  contents: write
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo test --locked
+      - run: cargo build --locked --release
+      - run: |
+          & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" setup.iss
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          gh release create $env:GITHUB_REF_NAME Output/doen444-Setup.exe --verify-tag --generate-notes
+        env:
+          GH_TOKEN: ${{ github.token }}
