@@ -1,7 +1,7 @@
 [Setup]
 AppId=doen444
 AppName=doen444
-AppVersion=1.4.0
+AppVersion=1.4.1
 AppPublisher=Pouria444r
 DefaultDirName={localappdata}\Programs\doen444
 PrivilegesRequired=lowest

@@ -58,7 +58,7 @@ const CATEGORIES: [&str; 8] = [
     "Software",
     "Other",
 ];
-const STATUS: [&str; 4] = ["All statuses", "Active", "Completed", "Blocked"];
+const STATUS: [&str; 4] = ["All statuses", "Active", "Completed", "Unavailable"];
 pub fn theme(ctx: &egui::Context) {
     let mut style = (*ctx.global_style()).clone();
     style.visuals = egui::Visuals::light();
@@ -210,33 +210,18 @@ impl App {
                         if button(ui, "Clear", false) {
                             self.input.clear();
                         }
-                        if button(ui, "Paste links", false) {
-                            ui.ctx()
-                                .send_viewport_cmd(egui::ViewportCommand::RequestPaste);
+                        if button(ui, "Paste & check", true) {
+                            self.paste_and_check();
                         }
                     });
                 });
                 let size = ui.available_width();
-                let editor = ui.add_sized(
+                ui.add_sized(
                     [size, (ui.available_height() - 94.).max(65.)],
                     egui::TextEdit::multiline(&mut self.input)
                         .hint_text("Paste links here, one per line")
                         .desired_width(size),
                 );
-                if ui
-                    .ctx()
-                    .input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Paste(_))))
-                    && !editor.has_focus()
-                {
-                    ui.ctx().input(|i| {
-                        for event in &i.events {
-                            if let egui::Event::Paste(text) = event {
-                                self.input.push_str("\n");
-                                self.input.push_str(text);
-                            }
-                        }
-                    });
-                }
                 label(ui, "Save to");
                 folder(ui, &mut self.dir);
             });
@@ -272,9 +257,9 @@ impl App {
                         std::thread::spawn(move||{let _=tx.send(Event::Scan(index::run(path)));});
                     }
                     if button(ui,"Clear index",false){index::clear();self.report.clear();self.status="Index cleared".into();}
-                    hint(ui,&format!("{} unique files",index::count()));
+                    hint(ui,&format!("{} unique names",index::count()));
                 });
-                hint(ui,"Scans subfolders locally and groups numbered parts.");
+                hint(ui,"Checks file names only, including numbered parts in subfolders.");
                 if !self.report.is_empty(){ui.label(&self.report);}
                 ui.separator();
                 label(ui,"Network options");
@@ -299,22 +284,31 @@ impl App {
             }
         });
         if self.plan.is_some() {
+            let selected = self.rows.iter().filter(|r| matches!(r.state, 0 | 6));
+            let size = selected
+                .clone()
+                .filter_map(|row| row.size)
+                .fold(0u64, u64::saturating_add);
+            let unknown = selected.filter(|row| row.size.is_none()).count();
             hint(
                 ui,
                 &format!(
-                    "{}  ·  {}",
-                    self.report.lines().next().unwrap_or(""),
-                    self.report.lines().nth(2).unwrap_or("")
+                    "{} known  ·  {unknown} unknown  ·  {} free",
+                    review::size_label(size),
+                    review::size_label(self.plan.as_ref().unwrap().free)
                 ),
             );
             hint(ui, &self.dir);
         }
         let mut count = 0;
-        for row in &self.rows {
+        for (i, row) in self.rows.iter_mut().enumerate() {
             if self.category != 0 && category(&row.name) != CATEGORIES[self.category] {
                 continue;
             }
-            if self.filter != 0 && row.state as usize != self.filter {
+            if self.filter != 0
+                && row.state as usize != self.filter
+                && !(self.filter == 1 && row.state == 4)
+            {
                 continue;
             }
             count += 1;
@@ -322,8 +316,11 @@ impl App {
             let bytes = row.progress.bytes.load(Ordering::Relaxed);
             let state = match row.state {
                 2 => "Saved",
-                3 => "Blocked",
-                _ if self.plan.is_some() => "Ready",
+                3 => "Unavailable",
+                4 => "Checking…",
+                5 => "Skipped",
+                6 => "Keep both",
+                _ if self.plan.is_some() || row.state == 0 => "Available",
                 _ if phase == 2 => "Checking",
                 _ if phase == 1 => "Downloading",
                 _ => "Queued",
@@ -335,7 +332,7 @@ impl App {
             glass().show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
-                    let width = (ui.available_width() - 236.).max(100.);
+                    let width = (ui.available_width() - 305.).max(100.);
                     ui.vertical(|ui| {
                         ui.set_width(width);
                         ui.add(
@@ -348,7 +345,32 @@ impl App {
                         );
                     });
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if button(ui, "Details", false) {
+                        if self.plan.is_some() && matches!(row.state, 5 | 6) {
+                            if button(
+                                ui,
+                                if row.state == 5 {
+                                    "Download again"
+                                } else {
+                                    "Skip"
+                                },
+                                row.state == 6,
+                            ) {
+                                if row.state == 5 {
+                                    row.state = 4;
+                                    row.detail = "Checking source for a new copy…".into();
+                                    let url = row.url.clone();
+                                    let tx = self.tx.clone();
+                                    let ip = self.plan.as_ref().unwrap().ip;
+                                    std::thread::spawn(move || {
+                                        let _ =
+                                            tx.send(Event::Rechecked(i, review::probe(&url, ip)));
+                                    });
+                                } else {
+                                    row.state = 5;
+                                    row.detail = "Same name found. Skipped by default.".into();
+                                }
+                            }
+                        } else if button(ui, "Details", false) {
                             let dest = if row.path.as_os_str().is_empty() {
                                 Path::new(&self.dir)
                                     .join(category(&row.name))
@@ -397,7 +419,7 @@ impl App {
                 ui.vertical_centered(|ui| {
                     ui.add_space(22.);
                     label(ui, "No files in this view");
-                    hint(ui, "Choose All files and All statuses, or add links.");
+                    hint(ui, "Copy a link and click Paste & check.");
                     ui.add_space(22.);
                 });
             });
@@ -439,25 +461,45 @@ impl App {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if self.plan.is_some() && button(ui, "Confirm download", true) {
+                        if !self.busy
+                            && self.page == Page::Queue
+                            && button(ui, "Paste & check", true)
+                        {
+                            self.paste_and_check();
+                        }
+                        if self.plan.is_some()
+                            && self.rows.iter().any(|r| matches!(r.state, 0 | 6))
+                            && !self.rows.iter().any(|r| r.state == 4)
+                            && button(ui, "Confirm download", true)
+                        {
                             self.launch();
                         }
                         if self.busy
+                            && !(self.plan.is_some() && self.rows.iter().any(|r| r.state == 4))
                             && button(ui, if self.plan.is_some() { "Back" } else { "Stop" }, false)
                         {
                             self.stop();
                         }
-                        if !self.busy
-                            && self.page == Page::Add
-                            && button(ui, "Review downloads", true)
-                        {
+                        if !self.busy && self.page == Page::Add && button(ui, "Add & check", true) {
                             self.start();
                         }
                         ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                            ui.add(
-                                egui::Label::new(RichText::new(&self.status).color(INK)).truncate(),
-                            )
-                            .on_hover_text(&self.status);
+                            let status = if self.plan.is_some() {
+                                let ready = self
+                                    .rows
+                                    .iter()
+                                    .filter(|r| matches!(r.state, 0 | 6))
+                                    .count();
+                                let skipped = self.rows.iter().filter(|r| r.state == 5).count();
+                                let failed = self.rows.iter().filter(|r| r.state == 3).count();
+                                format!(
+                                    "{ready} ready  ·  {skipped} skipped  ·  {failed} unavailable"
+                                )
+                            } else {
+                                self.status.clone()
+                            };
+                            ui.add(egui::Label::new(RichText::new(&status).color(INK)).truncate())
+                                .on_hover_text(&status);
                         });
                     });
                 });
@@ -492,6 +534,8 @@ fn responsive_pages() {
             })
         })
         .collect();
+    app.rows[0].state = 5;
+    app.rows[1].state = 3;
     for size in [[660., 460.], [940., 635.], [1280., 720.]] {
         for page in [Page::Add, Page::Queue, Page::Settings] {
             app.page = page;

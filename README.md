@@ -2,7 +2,7 @@
 
 ![doen444](logo.png)
 
-A Rust download manager for Windows x64. Start with Add links, choose a network and destination, then review the source, size and free space before confirming. Downloads shows category and status filters. All files displays the complete list. Settings controls parallel downloads, folder scanning and signed updates.
+A Rust download manager for Windows x64. Copy a link and click Paste & check, or enter links and click Add & check. Each source shows its own status before confirmation. If the server refuses HEAD, a range request checks availability without saving a file. Downloads shows category and status filters. All files displays the complete list. Settings controls parallel downloads, folder scanning and signed updates.
 
 ## Networking
 
@@ -10,7 +10,7 @@ Automatic uses the Windows route. A selected adapter binds each socket to its so
 
 ## Files
 
-Scan folder builds a session-only SHA-256 index and groups numbered parts. It does not modify existing files. When a matching Content-Digest is available, review can skip an identical file before downloading. Otherwise the app can warn about matching names and sizes and compare downloaded content before saving. Existing files are preserved. Downloads use a local fixed drive with NTFS alternate data streams. The built-in checks inspect file signatures, selected active content in the first 64 KiB and ZIP directory entries. These checks are heuristic. The app does not run downloads or invoke external antivirus software.
+Scan folder indexes names and groups numbered parts for the current session. No file contents are read for indexing. Existing names are skipped before contacting the source. Select Download again to check that link and keep both copies. Downloads use a local fixed drive with NTFS alternate data streams. The built-in checks inspect file signatures, selected active content in the first 64 KiB and ZIP directory entries. These checks are heuristic. The app does not run downloads or invoke external antivirus software.
 
 ## Installation and updates
 

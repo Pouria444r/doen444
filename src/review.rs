@@ -9,6 +9,7 @@ pub struct Plan {
     pub dir: std::path::PathBuf,
     pub ip: Option<network::Adapter>,
     pub report: String,
+    pub free: u64,
 }
 #[link(name = "kernel32")]
 extern "system" {
@@ -27,69 +28,70 @@ pub fn size_label(n: u64) -> String {
     }
     unreachable!()
 }
-fn header(data: &str) -> Result<Option<u64>, &'static str> {
-    let (headers, status) = data.rsplit_once('\n').ok_or("Invalid response")?;
-    if status == "405" || status == "501" {
-        return Ok(None);
+pub fn http_error(code: u16) -> String {
+    let reason = match code {
+        401 => "Sign-in required",
+        403 => "Access denied or expired link",
+        404 => "File not found",
+        410 => "File removed",
+        429 => "Too many requests",
+        500..=599 => "Server error",
+        _ => "Download unavailable",
+    };
+    format!("HTTP {code} · {reason}")
+}
+pub fn probe(url: &str, ip: Option<network::Adapter>) -> Result<Option<u64>, String> {
+    let mut response = network::request(url, ip, true)?;
+    if matches!(response.status().as_u16(), 400 | 403 | 405 | 501) {
+        response = network::range_probe(url, ip)?;
     }
-    if status != "200" {
-        return Err("Source unavailable");
+    let code = response.status().as_u16();
+    if code == 206 {
+        let range = response
+            .headers()
+            .get("content-range")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.strip_prefix("bytes 0-0/"))
+            .ok_or("Invalid partial response")?;
+        if range == "*" {
+            return Ok(None);
+        }
+        let total = range.parse::<u64>().map_err(|_| "Invalid file size")?;
+        if total == 0 {
+            return Err("Empty file".into());
+        }
+        return Ok(Some(total));
+    }
+    if code != 200 {
+        return Err(http_error(code));
     }
     let mut length = None;
-    for line in headers.lines() {
-        if line.starts_with("HTTP/") {
-            length = None
+    for value in response.headers().get_all("content-length") {
+        let size = value
+            .to_str()
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .ok_or("Invalid file size")?;
+        if length.is_some_and(|n| n != size) {
+            return Err("Conflicting sizes".into());
         }
-        if let Some((key, val)) = line.split_once(':') {
-            if key.eq_ignore_ascii_case("content-length") {
-                let value = val.trim().parse::<u64>().map_err(|_| "Invalid file size")?;
-                if length.is_some_and(|n| n != value) {
-                    return Err("Conflicting sizes");
-                }
-                length = Some(value);
-            }
-        }
+        length = Some(size);
     }
     if length == Some(0) {
-        return Err("Empty file");
+        return Err("Empty file".into());
     }
     Ok(length)
 }
-fn digest_header(value: &str) -> Option<[u8; 32]> {
-    use base64::Engine;
-    let body = value
-        .split(',')
-        .find_map(|s| s.trim().strip_prefix("sha-256=:")?.strip_suffix(':'))?;
-    base64::engine::general_purpose::STANDARD
-        .decode(body)
-        .ok()?
-        .try_into()
-        .ok()
-}
-fn probe(
-    url: &str,
-    ip: Option<network::Adapter>,
-) -> Result<(Option<u64>, Option<[u8; 32]>), &'static str> {
-    let response = network::request(url, ip, true).map_err(|_| "Connection, DNS or TLS failed")?;
-    let mut data = String::new();
-    for value in response.headers().get_all("content-length") {
-        data.push_str(&format!(
-            "Content-Length: {}\r\n",
-            value.to_str().map_err(|_| "Invalid size")?
-        ));
-    }
-    let size = header(&format!("{data}\n{}", response.status().as_u16()))?;
-    let hash = response
-        .headers()
-        .get("content-digest")
-        .and_then(|v| v.to_str().ok())
-        .and_then(digest_header);
-    Ok((size, hash))
+pub fn existing(dir: &Path, file: &str) -> bool {
+    dir.join(file).is_file()
+        || dir.join(category(file)).join(file).is_file()
+        || index::candidate(file).is_some()
 }
 pub fn review(
     urls: Vec<String>,
     dir: std::path::PathBuf,
     ip: Option<network::Adapter>,
+    checked: impl Fn(usize, Result<Option<u64>, String>) + Sync,
 ) -> Result<Plan, String> {
     if !safe_folder(&dir) {
         return Err("Invalid local folder".into());
@@ -104,7 +106,7 @@ pub fn review(
     }
     let mut jobs = Vec::new();
     let mut report = format!(
-        "Destination   {}\r\nFree space   {}\r\n\r\n",
+        "Destination   {}\r\nFree space   {}\r\n",
         dir.display(),
         size_label(free)
     );
@@ -126,7 +128,13 @@ pub fn review(
                     let Some((index, url)) = pending.lock().unwrap().next() else {
                         break;
                     };
-                    let result = probe(url, ip);
+                    let file = name(url);
+                    let result = if existing(&dir, &file) {
+                        Ok(None)
+                    } else {
+                        probe(url, ip)
+                    };
+                    checked(index, result.clone());
                     output.lock().unwrap()[index] = Some(result);
                 }
             });
@@ -136,53 +144,23 @@ pub fn review(
         if CANCEL.load(Ordering::Acquire) {
             return Err("Review cancelled".into());
         }
-        let n = name(&url);
-        let source = url
-            .split_once("://")
-            .unwrap()
-            .1
-            .split(['/', '?', '#'])
-            .next()
-            .unwrap();
-        let protocol = if url.starts_with("https://") {
-            "HTTPS"
-        } else {
-            "HTTP • unencrypted"
-        };
         match result.ok_or("Review cancelled")? {
-            Ok((size, digest)) => {
-                if let Some(path) = digest.and_then(index::match_hash) {
-                    report.push_str(&format!(
-                        "Skipped    Already downloaded   {n}\r\n{}\r\n",
-                        path.display()
-                    ));
-                    continue;
-                }
-                let label = if let Some(n) = size {
+            Ok(size) => {
+                if let Some(n) = size {
                     total = total.saturating_add(n);
-                    size_label(n)
                 } else {
                     unknown += 1;
-                    "Unknown size".into()
-                };
-                report.push_str(&format!(
-                    "{label}    {protocol}    {source}\r\n{}\\{n}\r\n\r\n",
-                    category(&n)
-                ));
+                }
                 jobs.push(Job {
                     url,
                     size,
                     keep_both: false,
                 });
             }
-            Err(error) => {
-                report.push_str(&format!("Skipped    {source}    {error}\r\n{n}\r\n\r\n"))
-            }
+            Err(_) => continue,
         }
     }
-    if jobs.is_empty() {
-        return Err(report);
-    }
+
     if total > free {
         return Err(format!(
             "Not enough free space. Required {}\r\n{report}",
@@ -202,25 +180,36 @@ pub fn review(
         dir,
         ip,
         report,
+        free,
     })
 }
 #[cfg(test)]
 mod tests {
     use super::*;
     #[test]
-    fn sizes() {
-        assert_eq!(
-            digest_header("sha-256=:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=:"),
-            Some([0; 32])
-        );
-        assert!(digest_header("sha-256=:invalid:").is_none());
-        assert_eq!(
-            header(
-                "HTTP/1.1 302\r\nContent-Length: 3\r\nHTTP/1.1 200\r\nContent-Length: 400\r\n\n200"
-            ),
-            Ok(Some(400))
-        );
-        assert_eq!(header("HTTP/1.1 200\r\n\n200"), Ok(None));
-        assert!(header("HTTP/1.1 404\r\n\n404").is_err());
+    fn head_rejected_uses_range_without_downloading() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            for (method, reply) in [
+                ("HEAD", "405 Method Not Allowed\r\nContent-Length: 0"),
+                (
+                    "GET",
+                    "206 Partial Content\r\nContent-Range: bytes 0-0/8000\r\nContent-Length: 1",
+                ),
+            ] {
+                let (mut client, _) = listener.accept().unwrap();
+                let mut buf = [0; 2048];
+                let count = client.read(&mut buf).unwrap();
+                let header = String::from_utf8_lossy(&buf[..count]);
+                assert!(header.starts_with(method));
+                if method == "GET" {
+                    assert!(header.to_ascii_lowercase().contains("range: bytes=0-0"));
+                }
+                write!(client, "HTTP/1.1 {reply}\r\nConnection: close\r\n\r\n").unwrap();
+            }
+        });
+        assert_eq!(probe(&format!("http://{addr}/a.zip"), None), Ok(Some(8000)));
+        server.join().unwrap();
     }
 }

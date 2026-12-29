@@ -305,23 +305,48 @@ pub fn request(
     network: Option<Adapter>,
     head: bool,
 ) -> Result<ureq::http::Response<ureq::Body>, String> {
+    perform(
+        url,
+        network,
+        if head { Method::Head } else { Method::Download },
+    )
+}
+pub fn range_probe(
+    url: &str,
+    network: Option<Adapter>,
+) -> Result<ureq::http::Response<ureq::Body>, String> {
+    perform(url, network, Method::Probe)
+}
+enum Method {
+    Head,
+    Probe,
+    Download,
+}
+fn perform(
+    url: &str,
+    network: Option<Adapter>,
+    method: Method,
+) -> Result<ureq::http::Response<ureq::Body>, String> {
     let agent = agent(network);
     let mut url = url.to_owned();
     for _ in 0..=5 {
         if crate::CANCEL.load(std::sync::atomic::Ordering::Acquire) {
             return Err("Cancelled".into());
         }
-        let result = if head {
-            agent.head(&url).call()
-        } else {
-            agent.get(&url).call()
+        let result = match method {
+            Method::Head => agent.head(&url).call(),
+            Method::Probe => agent.get(&url).header("Range", "bytes=0-0").call(),
+            Method::Download => agent.get(&url).call(),
         };
-        let response = result.map_err(|_| {
-            if network.is_some() {
-                "Network, DNS or TLS failed on selected adapter"
-            } else {
-                "Network, DNS or TLS failed"
+        let response = result.map_err(|error| match error {
+            Error::HostNotFound => "DNS lookup failed".to_string(),
+            Error::Timeout(_) => "Connection timed out".to_string(),
+            Error::NativeTls(_) => "TLS certificate or handshake failed".to_string(),
+            Error::Io(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => {
+                "Server refused connection".to_string()
             }
+            _ if network.is_some() => "Connection failed on selected adapter".to_string(),
+            _ => "Connection failed".to_string(),
         })?;
         if !matches!(response.status().as_u16(), 301 | 302 | 303 | 307 | 308) {
             return Ok(response);

@@ -103,12 +103,13 @@ fn name(url: &str) -> String {
         .rsplit('/')
         .next()
         .unwrap_or("");
-    let s: String = raw
+    let decoded = percent_encoding::percent_decode_str(raw).decode_utf8_lossy();
+    let s: String = decoded
         .chars()
-        .filter(|c| c.is_alphanumeric() || "-_.".contains(*c))
+        .filter(|c| c.is_alphanumeric() || "-_. ()[]".contains(*c))
         .take(110)
         .collect();
-    let s = s.trim_matches('.');
+    let s = s.trim_matches(['.', ' ']);
     let base = s.split('.').next().unwrap_or("").to_ascii_uppercase();
     if matches!(base.as_str(), "CON" | "PRN" | "NUL" | "AUX")
         || (base.len() == 4
@@ -167,7 +168,9 @@ fn download(
     let result = (|| -> std::io::Result<std::path::PathBuf> {
         let response = network::request(&url, ip, false).map_err(std::io::Error::other)?;
         if response.status() != 200 {
-            return Err(std::io::Error::other("Source unavailable"));
+            return Err(std::io::Error::other(review::http_error(
+                response.status().as_u16(),
+            )));
         }
         let mut body = response.into_body().into_reader();
         let mut f = f;
@@ -204,13 +207,6 @@ fn download(
             p.phase.store(2, Ordering::Relaxed);
         }
         inspect::inspect(&tmp, &n).map_err(std::io::Error::other)?;
-        if !keep_both && index::count() > 0 {
-            let hash = index::digest(&tmp)?;
-            if let Some(existing) = index::match_hash(hash) {
-                fs::remove_file(&tmp)?;
-                return Ok(existing);
-            }
-        }
         if CANCEL.load(Ordering::Acquire) {
             return Err(std::io::Error::other("Cancelled"));
         }
@@ -253,6 +249,11 @@ fn resolve_conflicts(plan: &mut review::Plan, ask: impl Fn(&str) -> i32) -> bool
     for mut job in std::mem::take(&mut plan.jobs) {
         let file = name(&job.url);
         let path = plan.dir.join(category(&file)).join(&file);
+        if job.keep_both {
+            paths.insert(path.to_string_lossy().to_lowercase());
+            accepted.push(job);
+            continue;
+        }
         let existing = match fs::symlink_metadata(&path) {
             Ok(info) => Some(format!(
                 "A file already exists at {} ({}).",
@@ -273,9 +274,9 @@ fn resolve_conflicts(plan: &mut review::Plan, ask: impl Fn(&str) -> i32) -> bool
             .any(|r| r.state == 2 && r.url == job.url);
         let warning = existing
             .or_else(|| {
-                index::candidate(&file, job.size).map(|p| {
+                index::candidate(&file).map(|p| {
                     format!(
-                        "A file with this name and size was found at {}. Content may differ.",
+                        "A file with this name was found at {}. Content may differ.",
                         p.display()
                     )
                 })
@@ -323,6 +324,68 @@ mod tests {
             &std::env::var_os("SystemRoot").unwrap()
         )));
         assert_eq!(name("https://site/CON.pdf"), "file_CON.pdf");
+        assert_eq!(name("https://site/Film%20One.mp4"), "Film One.mp4");
+    }
+    #[test]
+    fn mixed_review_skips_existing_and_reports_404() {
+        let dir = std::env::current_dir()
+            .unwrap()
+            .join(format!("quick-check-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let folder = dir.join("Images");
+        fs::create_dir(&folder).unwrap();
+        let existing = folder.join("already.jpg");
+        fs::write(&existing, b"previous").unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut client, _) = listener.accept().unwrap();
+                let mut buf = [0; 1024];
+                let n = client.read(&mut buf).unwrap();
+                let text = String::from_utf8_lossy(&buf[..n]);
+                assert!(text.starts_with("HEAD "));
+                assert!(!text.contains("already.jpg"));
+                let status = if text.contains("missing.jpg") {
+                    "404 Not Found"
+                } else {
+                    "200 OK"
+                };
+                write!(
+                    client,
+                    "HTTP/1.1 {status}\r\nContent-Length: 42\r\nConnection: close\r\n\r\n"
+                )
+                .unwrap();
+            }
+        });
+        let urls = ["already.jpg", "missing.jpg", "ready.jpg"]
+            .map(|file| format!("http://{address}/{file}"))
+            .to_vec();
+        let results = Mutex::new(vec![None; 3]);
+        let mut plan = review::review(urls.clone(), dir.clone(), None, |i, result| {
+            results.lock().unwrap()[i] = Some(result)
+        })
+        .unwrap();
+        server.join().unwrap();
+        let outcomes = results.into_inner().unwrap();
+        assert_eq!(outcomes[0], Some(Ok(None)));
+        assert!(outcomes[1]
+            .as_ref()
+            .unwrap()
+            .as_ref()
+            .unwrap_err()
+            .contains("404"));
+        assert_eq!(outcomes[2], Some(Ok(Some(42))));
+        let mut app = App::new();
+        app.rows = plan.jobs.iter().map(Row::from_job).collect();
+        app.rows[0].state = 5;
+        app.selected_jobs(&mut plan);
+        assert_eq!(plan.jobs.len(), 1);
+        assert_eq!(plan.jobs[0].url, urls[2]);
+        assert_eq!(fs::read(&existing).unwrap(), b"previous");
+        fs::remove_file(existing).unwrap();
+        fs::remove_dir(folder).unwrap();
+        fs::remove_dir(dir).unwrap();
     }
     #[test]
     fn review_and_block() {
@@ -348,7 +411,7 @@ mod tests {
             }
         });
         let url = format!("http://{addr}/photo.jpg?secret=value");
-        let plan = review::review(vec![url.clone()], dir.clone(), None).unwrap();
+        let plan = review::review(vec![url.clone()], dir.clone(), None, |_, _| {}).unwrap();
         assert_eq!(plan.jobs[0].size, Some(8));
         assert!(!plan.report.contains("secret"));
         assert!(!dir.join("Images").exists());
@@ -381,6 +444,7 @@ mod tests {
                 dir: dir.clone(),
                 ip: None,
                 report: String::new(),
+                free: u64::MAX,
             };
             assert_eq!(
                 resolve_conflicts(&mut plan, |prompt| {
@@ -537,6 +601,8 @@ enum Page {
 }
 enum Event {
     Review(Result<review::Plan, String>),
+    Checked(usize, Result<Option<u64>, String>),
+    Rechecked(usize, Result<Option<u64>, String>),
     Result(usize, Result<PathBuf, String>),
     Finished,
     Scan(String),
@@ -631,11 +697,34 @@ impl App {
         self.reserve = false;
         self.status = status;
     }
+    fn paste_and_check(&mut self) {
+        let Ok(text) = clipboard_win::get_clipboard_string() else {
+            self.status = "Clipboard is unavailable. Paste a link manually.".into();
+            return;
+        };
+        let urls = links(&text);
+        if urls.is_empty() {
+            self.status = "Copy an HTTP or HTTPS link first.".into();
+            return;
+        }
+        if self.page != Page::Add {
+            self.input.clear();
+        }
+        if !self.input.is_empty() {
+            self.input.push('\n');
+        }
+        self.input.push_str(&urls.join("\n"));
+        self.start();
+    }
     fn start(&mut self) {
         let dir = PathBuf::from(&self.dir);
         let jobs = links(&self.input);
-        if jobs.is_empty() || !safe_folder(&dir) {
-            self.status = "Enter valid links and choose an existing local folder".into();
+        if jobs.is_empty() {
+            self.status = "Enter an HTTP or HTTPS link".into();
+            return;
+        }
+        if !safe_folder(&dir) {
+            self.status = "Choose an existing local folder using Browse".into();
             return;
         }
         let ip = match self.network() {
@@ -656,12 +745,36 @@ impl App {
             }
         }
         self.begin("Checking links, destination and free space…");
+        *PREVIOUS.lock().unwrap() = std::mem::take(&mut self.rows);
+        self.rows = jobs
+            .iter()
+            .map(|url| {
+                let mut row = Row::from_job(&review::Job {
+                    url: url.clone(),
+                    size: None,
+                    keep_both: false,
+                });
+                row.state = 4;
+                row
+            })
+            .collect();
+        self.page = Page::Queue;
+        self.category = 0;
+        self.filter = 0;
+        self.report.clear();
         let tx = self.tx.clone();
         std::thread::spawn(move || {
-            let _ = tx.send(Event::Review(review::review(jobs, dir, ip)));
+            let result = review::review(jobs, dir, ip, |i, result| {
+                let _ = tx.send(Event::Checked(i, result));
+            });
+            let _ = tx.send(Event::Review(result));
         });
     }
     fn stop(&mut self) {
+        if self.plan.is_some() && self.rows.iter().any(|r| r.state == 4) {
+            self.status = "Wait for the link check to finish".into();
+            return;
+        }
         if self.plan.take().is_some() {
             self.rows = std::mem::take(&mut *PREVIOUS.lock().unwrap());
             self.page = Page::Add;
@@ -671,13 +784,40 @@ impl App {
             self.status = "Stopping…".into();
         }
     }
+    fn selected_jobs(&self, plan: &mut review::Plan) {
+        let selected = self
+            .rows
+            .iter()
+            .filter(|r| matches!(r.state, 0 | 6))
+            .map(|r| (r.url.as_str(), r.state == 6))
+            .collect::<std::collections::HashMap<_, _>>();
+        plan.jobs.retain_mut(|job| {
+            let Some(again) = selected.get(job.url.as_str()) else {
+                return false;
+            };
+            job.keep_both = *again;
+            true
+        });
+    }
     fn launch(&mut self) {
         let Some(mut plan) = self.plan.take() else {
             return;
         };
+        self.selected_jobs(&mut plan);
         if !resolve_conflicts(&mut plan, |prompt| ask("Possible duplicate", prompt, 0x133)) {
             self.plan = Some(plan);
             self.stop();
+            return;
+        }
+        let total = plan
+            .jobs
+            .iter()
+            .filter_map(|j| j.size)
+            .fold(0u64, u64::saturating_add);
+        if total > plan.free {
+            self.plan = Some(plan);
+            self.stop();
+            self.status = "Not enough disk space".into();
             return;
         }
         let unknown = plan.jobs.iter().filter(|j| j.size.is_none()).count();
@@ -696,7 +836,13 @@ impl App {
             self.stop();
             return;
         }
+        let failed = self
+            .rows
+            .drain(..)
+            .filter(|r| matches!(r.state, 3 | 5))
+            .collect::<Vec<_>>();
         self.rows = plan.jobs.iter().map(Row::from_job).collect();
+        self.input.clear();
         let queue = plan
             .jobs
             .into_iter()
@@ -707,6 +853,7 @@ impl App {
             })
             .collect::<Vec<_>>();
         self.active = queue.len();
+        self.rows.extend(failed);
         self.rows.append(&mut PREVIOUS.lock().unwrap());
         self.filter = 0;
         self.category = 0;
@@ -742,23 +889,68 @@ impl App {
     fn poll(&mut self, ctx: &egui::Context) {
         while let Ok(event) = self.rx.try_recv() {
             match event {
-                Event::Review(Ok(plan)) if !CANCEL.load(Ordering::Acquire) => {
-                    if plan.report.contains("Skipped    ") {
-                        ask("Skipped links", &plan.report, 0x30);
+                Event::Rechecked(i, result) => {
+                    let Some(row) = self.rows.get_mut(i) else {
+                        continue;
+                    };
+                    match result {
+                        Ok(size) => {
+                            row.size = size;
+                            row.state = 6;
+                            row.detail = "A new copy will be saved.".into();
+                            if let Some(job) = self
+                                .plan
+                                .as_mut()
+                                .and_then(|p| p.jobs.iter_mut().find(|j| j.url == row.url))
+                            {
+                                job.size = size;
+                            }
+                        }
+                        Err(error) => {
+                            row.state = 3;
+                            row.detail = error;
+                        }
                     }
-                    self.report = plan.report.clone();
-                    *PREVIOUS.lock().unwrap() = std::mem::take(&mut self.rows);
-                    self.rows = plan.jobs.iter().map(Row::from_job).collect();
-                    self.page = Page::Queue;
-                    self.category = 0;
-                    self.filter = 0;
-                    self.status = "Review sizes and destination before confirming".into();
-                    self.plan = Some(plan);
                 }
-                Event::Review(Ok(_)) => self.finish("Review cancelled".into()),
-                Event::Review(Err(e)) => {
-                    self.finish(e.lines().next().unwrap_or("Review failed").into());
-                    ask("Review failed", &e, 0x30);
+                Event::Checked(i, result) => {
+                    let row = &mut self.rows[i];
+                    match result {
+                        Ok(size) => {
+                            row.size = size;
+                            row.state = 0;
+                            if review::existing(Path::new(&self.dir), &row.name)
+                                || PREVIOUS
+                                    .lock()
+                                    .unwrap()
+                                    .iter()
+                                    .any(|r| r.state == 2 && r.url == row.url)
+                            {
+                                row.detail =
+                                    "Same name found. Skipped unless you choose Download again."
+                                        .into();
+                                row.state = 5;
+                            }
+                        }
+                        Err(error) => {
+                            row.detail = error;
+                            row.state = 3;
+                        }
+                    }
+                }
+                Event::Review(Ok(plan)) if !CANCEL.load(Ordering::Acquire) => {
+                    self.report = plan.report.clone();
+                    if plan.jobs.is_empty() {
+                        self.rows.append(&mut PREVIOUS.lock().unwrap());
+                        self.finish("No available files. See the reason on each row.".into());
+                    } else {
+                        self.status = "Choose Download again for any skipped files.".into();
+                        self.plan = Some(plan);
+                    }
+                }
+                Event::Review(result) => {
+                    self.rows = std::mem::take(&mut *PREVIOUS.lock().unwrap());
+                    self.page = Page::Add;
+                    self.finish(result.err().unwrap_or_else(|| "Review cancelled".into()));
                 }
                 Event::Result(i, result) => {
                     let row = &mut self.rows[i];
@@ -830,7 +1022,7 @@ impl App {
                 }
             }
         }
-        if self.busy && self.plan.is_none() {
+        if self.busy && (self.plan.is_none() || self.rows.iter().any(|r| r.state == 4)) {
             ctx.request_repaint_after(Duration::from_millis(250));
         }
     }
