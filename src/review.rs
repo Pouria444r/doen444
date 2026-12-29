@@ -7,7 +7,7 @@ pub struct Job {
 pub struct Plan {
     pub jobs: Vec<Job>,
     pub dir: std::path::PathBuf,
-    pub ip: Option<IpAddr>,
+    pub ip: Option<network::Adapter>,
     pub report: String,
 }
 #[link(name = "kernel32")]
@@ -55,32 +55,41 @@ fn header(data: &str) -> Result<Option<u64>, &'static str> {
     }
     Ok(length)
 }
-fn probe(url: &str, ip: Option<IpAddr>) -> Result<Option<u64>, &'static str> {
-    let mut cmd = transfer(ip);
-    let mut child = cmd
-        .args([
-            "--head",
-            "--max-time",
-            "15",
-            "--write-out",
-            "\n%{http_code}",
-        ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|_| "Connection failed")?;
-    let sent = write!(child.stdin.take().unwrap(), "url = \"{}\"\n", url);
-    let output = child.wait_with_output().map_err(|_| "Connection failed")?;
-    if sent.is_err() || !output.status.success() {
-        return Err("Connection or TLS check failed");
+fn digest_header(value: &str) -> Option<[u8; 32]> {
+    use base64::Engine;
+    let body = value
+        .split(',')
+        .find_map(|s| s.trim().strip_prefix("sha-256=:")?.strip_suffix(':'))?;
+    base64::engine::general_purpose::STANDARD
+        .decode(body)
+        .ok()?
+        .try_into()
+        .ok()
+}
+fn probe(
+    url: &str,
+    ip: Option<network::Adapter>,
+) -> Result<(Option<u64>, Option<[u8; 32]>), &'static str> {
+    let response = network::request(url, ip, true).map_err(|_| "Connection, DNS or TLS failed")?;
+    let mut data = String::new();
+    for value in response.headers().get_all("content-length") {
+        data.push_str(&format!(
+            "Content-Length: {}\r\n",
+            value.to_str().map_err(|_| "Invalid size")?
+        ));
     }
-    header(&String::from_utf8_lossy(&output.stdout))
+    let size = header(&format!("{data}\n{}", response.status().as_u16()))?;
+    let hash = response
+        .headers()
+        .get("content-digest")
+        .and_then(|v| v.to_str().ok())
+        .and_then(digest_header);
+    Ok((size, hash))
 }
 pub fn review(
     urls: Vec<String>,
     dir: std::path::PathBuf,
-    ip: Option<IpAddr>,
+    ip: Option<network::Adapter>,
 ) -> Result<Plan, String> {
     if !safe_folder(&dir) {
         return Err("Invalid local folder".into());
@@ -141,7 +150,14 @@ pub fn review(
             "HTTP • unencrypted"
         };
         match result.ok_or("Review cancelled")? {
-            Ok(size) => {
+            Ok((size, digest)) => {
+                if let Some(path) = digest.and_then(index::match_hash) {
+                    report.push_str(&format!(
+                        "Skipped    Already downloaded   {n}\r\n{}\r\n",
+                        path.display()
+                    ));
+                    continue;
+                }
                 let label = if let Some(n) = size {
                     total = total.saturating_add(n);
                     size_label(n)
@@ -193,6 +209,11 @@ mod tests {
     use super::*;
     #[test]
     fn sizes() {
+        assert_eq!(
+            digest_header("sha-256=:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=:"),
+            Some([0; 32])
+        );
+        assert!(digest_header("sha-256=:invalid:").is_none());
         assert_eq!(
             header(
                 "HTTP/1.1 302\r\nContent-Length: 3\r\nHTTP/1.1 200\r\nContent-Length: 400\r\n\n200"

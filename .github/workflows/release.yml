@@ -16,7 +16,6 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           gh release view $env:GITHUB_REF_NAME 2>$null
           if ($LASTEXITCODE -eq 0) { exit 0 }
-          gh release create $env:GITHUB_REF_NAME Output/doen444-Setup.exe --verify-tag --generate-notes
+          Write-Host "Release requires a signed installer and update manifest. Publish both using the documented signing process."
         env:
           GH_TOKEN: ${{ github.token }}
-
