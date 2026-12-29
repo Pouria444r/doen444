@@ -34,18 +34,66 @@ pub fn http_error(code: u16) -> String {
         403 => "Access denied or expired link",
         404 => "File not found",
         410 => "File removed",
+        416 => "Server rejected the requested byte range",
         429 => "Too many requests",
+        503 => "Service temporarily unavailable",
         500..=599 => "Server error",
         _ => "Download unavailable",
     };
     format!("HTTP {code} · {reason}")
 }
-pub fn probe(url: &str, ip: Option<network::Adapter>) -> Result<Option<u64>, String> {
-    let mut response = network::request(url, ip, true)?;
-    if matches!(response.status().as_u16(), 400 | 403 | 405 | 501) {
-        response = network::range_probe(url, ip)?;
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Check {
+    Ready {
+        size: Option<u64>,
+        source: String,
+        code: u16,
+        mime: String,
+    },
+    Existing,
+    HttpRedirect {
+        target: String,
+        code: u16,
+    },
+}
+pub fn probe(url: &str, ip: Option<network::Adapter>) -> Result<Check, String> {
+    let mut reply = network::check(url, ip, false)?;
+    if matches!(&reply,network::Reply::Response(r,_) if matches!(r.status().as_u16(),400|403|405|501))
+    {
+        reply = network::check(url, ip, true)?;
     }
+    let (response, final_url) = match reply {
+        network::Reply::Response(response, final_url) => (response, final_url),
+        network::Reply::HttpRedirect { target, code } => {
+            return Ok(Check::HttpRedirect { target, code })
+        }
+    };
     let code = response.status().as_u16();
+    if !matches!(code, 200 | 206) {
+        return Err(http_error(code));
+    }
+    let mime = response
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_lowercase();
+    let source = dashboard::host(&final_url).to_string();
+    let ready = |size| {
+        Ok(Check::Ready {
+            size,
+            source: source.clone(),
+            code,
+            mime: mime.clone(),
+        })
+    };
+    if mime == "text/html" && category(&name(url)) != "Other" {
+        return Err("Server returned a web page instead of the file".into());
+    }
     if code == 206 {
         let range = response
             .headers()
@@ -54,17 +102,15 @@ pub fn probe(url: &str, ip: Option<network::Adapter>) -> Result<Option<u64>, Str
             .and_then(|v| v.strip_prefix("bytes 0-0/"))
             .ok_or("Invalid partial response")?;
         if range == "*" {
-            return Ok(None);
+            return ready(None);
         }
         let total = range.parse::<u64>().map_err(|_| "Invalid file size")?;
         if total == 0 {
             return Err("Empty file".into());
         }
-        return Ok(Some(total));
+        return ready(Some(total));
     }
-    if code != 200 {
-        return Err(http_error(code));
-    }
+
     let mut length = None;
     for value in response.headers().get_all("content-length") {
         let size = value
@@ -80,7 +126,7 @@ pub fn probe(url: &str, ip: Option<network::Adapter>) -> Result<Option<u64>, Str
     if length == Some(0) {
         return Err("Empty file".into());
     }
-    Ok(length)
+    ready(length)
 }
 pub fn existing(dir: &Path, file: &str) -> bool {
     dir.join(file).is_file()
@@ -91,7 +137,7 @@ pub fn review(
     urls: Vec<String>,
     dir: std::path::PathBuf,
     ip: Option<network::Adapter>,
-    checked: impl Fn(usize, Result<Option<u64>, String>) + Sync,
+    checked: impl Fn(usize, Result<Check, String>) + Sync,
 ) -> Result<Plan, String> {
     if !safe_folder(&dir) {
         return Err("Invalid local folder".into());
@@ -130,7 +176,7 @@ pub fn review(
                     };
                     let file = name(url);
                     let result = if existing(&dir, &file) {
-                        Ok(None)
+                        Ok(Check::Existing)
                     } else {
                         probe(url, ip)
                     };
@@ -145,7 +191,11 @@ pub fn review(
             return Err("Review cancelled".into());
         }
         match result.ok_or("Review cancelled")? {
-            Ok(size) => {
+            Ok(check) => {
+                let size = match check {
+                    Check::Ready { size, .. } => size,
+                    _ => None,
+                };
                 if let Some(n) = size {
                     total = total.saturating_add(n);
                 } else {
@@ -187,6 +237,69 @@ pub fn review(
 mod tests {
     use super::*;
     #[test]
+    fn redirect_requires_explicit_approval() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let target = format!("http://{addr}/cdn/part15.rar");
+        let expected = target.clone();
+        let server = std::thread::spawn(move || {
+            for i in 0..2 {
+                let (mut client, _) = listener.accept().unwrap();
+                let mut buf = [0; 1024];
+                let n = client.read(&mut buf).unwrap();
+                let text = String::from_utf8_lossy(&buf[..n]);
+                if i == 0 {
+                    assert!(text.starts_with("HEAD /part15.rar "));
+                    write!(client,"HTTP/1.1 302 Found\r\nLocation: {target}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+                } else {
+                    assert!(text.starts_with("HEAD /cdn/part15.rar "));
+                    write!(client,"HTTP/1.1 200 OK\r\nContent-Type: application/vnd.rar\r\nContent-Length: 1024\r\nConnection: close\r\n\r\n").unwrap();
+                }
+            }
+        });
+        let result = probe(&format!("http://{addr}/part15.rar"), None).unwrap();
+        assert_eq!(
+            result,
+            Check::HttpRedirect {
+                target: expected.clone(),
+                code: 302
+            }
+        );
+        assert!(matches!(
+            probe(&expected, None),
+            Ok(Check::Ready {
+                size: Some(1024),
+                code: 200,
+                ..
+            })
+        ));
+        server.join().unwrap();
+    }
+    #[test]
+    fn server_error_and_html_responses() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            for status in [
+                "404 Not Found",
+                "429 Too Many Requests",
+                "503 Service Unavailable",
+                "200 OK",
+            ] {
+                let (mut client, _) = listener.accept().unwrap();
+                let mut buf = [0; 1024];
+                client.read(&mut buf).unwrap();
+                write!(client,"HTTP/1.1 {status}\r\nContent-Type: text/html; charset=UTF-8\r\nContent-Length: 128\r\nConnection: close\r\n\r\n").unwrap();
+            }
+        });
+        for reason in ["404", "429", "503", "web page"] {
+            assert!(probe(&format!("http://{addr}/file.zip"), None)
+                .unwrap_err()
+                .contains(reason));
+        }
+        server.join().unwrap();
+    }
+    #[test]
     fn head_rejected_uses_range_without_downloading() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
@@ -209,7 +322,14 @@ mod tests {
                 write!(client, "HTTP/1.1 {reply}\r\nConnection: close\r\n\r\n").unwrap();
             }
         });
-        assert_eq!(probe(&format!("http://{addr}/a.zip"), None), Ok(Some(8000)));
+        assert!(matches!(
+            probe(&format!("http://{addr}/a.zip"), None),
+            Ok(Check::Ready {
+                size: Some(8000),
+                code: 206,
+                ..
+            })
+        ));
         server.join().unwrap();
     }
 }

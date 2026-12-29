@@ -300,38 +300,64 @@ pub fn agent(network: Option<Adapter>) -> Agent {
         None => Agent::new_with_config(config),
     }
 }
+pub enum Reply {
+    Response(ureq::http::Response<ureq::Body>, String),
+    HttpRedirect { target: String, code: u16 },
+}
 pub fn request(
     url: &str,
     network: Option<Adapter>,
     head: bool,
 ) -> Result<ureq::http::Response<ureq::Body>, String> {
-    perform(
+    match perform(
         url,
         network,
         if head { Method::Head } else { Method::Download },
+    )? {
+        Reply::Response(response, _) => Ok(response),
+        Reply::HttpRedirect { .. } => {
+            Err("Server redirected to unencrypted HTTP. Review the link first.".into())
+        }
+    }
+}
+pub fn check(url: &str, network: Option<Adapter>, range: bool) -> Result<Reply, String> {
+    perform(
+        url,
+        network,
+        if range { Method::Probe } else { Method::Head },
     )
 }
-pub fn range_probe(
-    url: &str,
-    network: Option<Adapter>,
-) -> Result<ureq::http::Response<ureq::Body>, String> {
-    perform(url, network, Method::Probe)
+fn redirect(current: &str, location: &str) -> Result<String, String> {
+    if location.chars().any(|c| c.is_control() || c == '\\') {
+        return Err("Invalid redirect".into());
+    }
+    let mut target = url::Url::parse(current)
+        .and_then(|base| base.join(location))
+        .map_err(|_| "Invalid redirect")?;
+    target.set_fragment(None);
+    if !target.username().is_empty()
+        || target.password().is_some()
+        || !crate::valid_url(target.as_str())
+    {
+        return Err("Redirect address is not supported".into());
+    }
+    Ok(target.into())
 }
 enum Method {
     Head,
     Probe,
     Download,
 }
-fn perform(
-    url: &str,
-    network: Option<Adapter>,
-    method: Method,
-) -> Result<ureq::http::Response<ureq::Body>, String> {
+fn perform(url: &str, network: Option<Adapter>, method: Method) -> Result<Reply, String> {
     let agent = agent(network);
     let mut url = url.to_owned();
+    let mut visited = std::collections::HashSet::new();
     for _ in 0..=5 {
         if crate::CANCEL.load(std::sync::atomic::Ordering::Acquire) {
             return Err("Cancelled".into());
+        }
+        if !visited.insert(url.clone()) {
+            return Err("Redirect loop detected".into());
         }
         let result = match method {
             Method::Head => agent.head(&url).call(),
@@ -349,22 +375,21 @@ fn perform(
             _ => "Connection failed".to_string(),
         })?;
         if !matches!(response.status().as_u16(), 301 | 302 | 303 | 307 | 308) {
-            return Ok(response);
+            return Ok(Reply::Response(response, url));
         }
         let location = response
             .headers()
             .get("location")
             .and_then(|v| v.to_str().ok())
             .ok_or("Invalid redirect")?;
-        if location.starts_with('/') && !location.starts_with("//") && url.starts_with("https://") {
-            let origin = url[8..].split(['/', '?', '#']).next().unwrap();
-            url = format!("https://{origin}{location}");
-        } else {
-            url = location.to_owned();
+        let next = redirect(&url, location)?;
+        if next.starts_with("http://") {
+            return Ok(Reply::HttpRedirect {
+                target: next,
+                code: response.status().as_u16(),
+            });
         }
-        if !url.starts_with("https://") || !crate::valid_url(&url) {
-            return Err("Only HTTPS redirects are allowed".into());
-        }
+        url = next;
     }
     Err("Too many redirects".into())
 }
@@ -397,4 +422,22 @@ fn bind_on_local_interface() {
         .unwrap();
     let (_, source) = listener.accept().unwrap();
     assert_eq!(source.ip(), adapter.ip);
+}
+#[test]
+fn redirect_paths_and_schemes() {
+    let base = "https://files.example.org/archive/a.zip";
+    assert_eq!(
+        redirect(base, "../new/a.zip").unwrap(),
+        "https://files.example.org/new/a.zip"
+    );
+    assert_eq!(
+        redirect(base, "//cdn.example.org/a.zip").unwrap(),
+        "https://cdn.example.org/a.zip"
+    );
+    assert!(redirect(base, "file:///C:/Windows/a").is_err());
+    assert!(redirect(base, "http://user:pass@example.org/a.zip").is_err());
+    assert_eq!(
+        redirect(base, "http://cdn.example.org/a.zip").unwrap(),
+        "http://cdn.example.org/a.zip"
+    );
 }

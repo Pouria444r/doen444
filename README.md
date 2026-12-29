@@ -4,6 +4,20 @@
 
 A Rust download manager for Windows x64. Copy a link and click Paste & check, or enter links and click Add & check. Each source shows its own status before confirmation. If the server refuses HEAD, a range request checks availability without saving a file. Downloads shows category and status filters. All files displays the complete list. Settings controls parallel downloads, folder scanning and signed updates.
 
+## Background downloads
+
+Closing the window keeps the current queue and transfers running. Reopen from the notification area or launch the shortcut again. If Windows cannot register the icon, the window minimizes to the taskbar. Use Settings → Exit doen444 or the tray menu to quit. Closing the window does not save the queue across a reboot.
+
+## Link checks
+
+The application checks the source itself. It never submits user URLs to third-party checking services. It resolves relative addresses and checks redirects, response codes, media types and file sizes. Details shows the source, response, destination and current status. An HTTP redirect is paused until the user chooses the exact destination in Review HTTP. A second confirmation is required to download. The updater accepts only HTTPS redirects.
+
+Reference specifications used by the checker and local tests
+
+- [HTTP methods, redirects and ranges](https://www.rfc-editor.org/rfc/rfc9110.html)
+- [Relative URI references](https://www.rfc-editor.org/rfc/rfc3986.html)
+- [Rate-limit responses](https://www.rfc-editor.org/rfc/rfc6585.html)
+
 ## Networking
 
 Automatic uses the Windows route. A selected adapter binds each socket to its source address and interface index and scopes DNS queries to that interface. Selection errors stop the request. NoVPN requires a physical adapter. VPN drivers, routing policies and kill switches can still block or intercept traffic. Reserve requests a dynamic Windows Filtering Platform session to block other apps' connections on the selected interface during the batch. Windows may require additional permissions. A denied request stops the batch. The app does not elevate itself or change system routing. Dynamic filters expire at session close. This is not a guarantee of exclusive access to all OS traffic.

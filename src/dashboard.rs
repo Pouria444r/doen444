@@ -8,6 +8,8 @@ pub struct Row {
     pub detail: String,
     pub size: Option<u64>,
     pub state: u8,
+    pub http_target: Option<String>,
+    pub response: Option<String>,
     pub progress: Arc<Progress>,
 }
 #[derive(Default)]
@@ -16,6 +18,11 @@ pub struct Progress {
     pub phase: AtomicU8,
 }
 impl Row {
+    pub fn redirect(&mut self, target: String, code: u16) {
+        self.state = 7;
+        self.detail = format!("{code} · Redirect to HTTP · {}", host(&target));
+        self.http_target = Some(target);
+    }
     pub fn from_job(job: &review::Job) -> Self {
         let name = name(&job.url);
         let source = job
@@ -38,9 +45,16 @@ impl Row {
             detail: format!("{}   /   {source}   •   {scheme}", category(&name)),
             size: job.size,
             state: 0,
+            http_target: None,
+            response: None,
             progress: Arc::default(),
         }
     }
+}
+pub fn host(url: &str) -> &str {
+    url.split_once("://")
+        .map(|(_, tail)| tail.split(['/', '?', '#']).next().unwrap_or(""))
+        .unwrap_or("")
 }
 pub static PREVIOUS: Mutex<Vec<Row>> = Mutex::new(Vec::new());
 
@@ -155,12 +169,15 @@ impl App {
                 ui.add_enabled_ui(!self.busy, |ui| {
                     if button(ui, "Settings", self.page == Page::Settings) {
                         self.page = Page::Settings;
+                        self.details = None;
                     }
                     if button(ui, "Downloads", self.page == Page::Queue) {
                         self.page = Page::Queue;
+                        self.details = None;
                     }
                     if button(ui, "+ Add links", self.page == Page::Add) {
                         self.page = Page::Add;
+                        self.details = None;
                     }
                 });
             });
@@ -262,6 +279,9 @@ impl App {
                 hint(ui,"Checks file names only, including numbered parts in subfolders.");
                 if !self.report.is_empty(){ui.label(&self.report);}
                 ui.separator();
+                label(ui,"Background downloads");
+                hint(ui,if self.tray.as_ref().is_some_and(tray::Tray::available){"Close hides the window. Open or exit from the Windows notification area."}else{"Close minimizes the window to the taskbar."});
+                ui.separator();
                 label(ui,"Network options");
                 hint(ui,"NoVPN selects a physical adapter. VPN policies can still block the connection.");
                 hint(ui,"Reserve requests temporary Windows filtering rules. They expire with the batch.");
@@ -308,6 +328,7 @@ impl App {
             if self.filter != 0
                 && row.state as usize != self.filter
                 && !(self.filter == 1 && row.state == 4)
+                && !(self.filter == 3 && row.state == 7)
             {
                 continue;
             }
@@ -320,6 +341,7 @@ impl App {
                 4 => "Checking…",
                 5 => "Skipped",
                 6 => "Keep both",
+                7 => "HTTP redirect",
                 _ if self.plan.is_some() || row.state == 0 => "Available",
                 _ if phase == 2 => "Checking",
                 _ if phase == 1 => "Downloading",
@@ -370,25 +392,16 @@ impl App {
                                     row.detail = "Same name found. Skipped by default.".into();
                                 }
                             }
-                        } else if button(ui, "Details", false) {
-                            let dest = if row.path.as_os_str().is_empty() {
-                                Path::new(&self.dir)
-                                    .join(category(&row.name))
-                                    .join(&row.name)
+                        } else if button(
+                            ui,
+                            if row.state == 7 {
+                                "Review HTTP"
                             } else {
-                                row.path.clone()
-                            };
-                            ask(
-                                "File details",
-                                &format!(
-                                    "{}\n{}\n{}\n{}",
-                                    row.name,
-                                    row.detail,
-                                    size,
-                                    dest.display()
-                                ),
-                                0x40,
-                            );
+                                "Details"
+                            },
+                            row.state == 7,
+                        ) {
+                            self.details = Some(i);
                         }
                         ui.vertical(|ui| {
                             ui.label(RichText::new(state).strong().color(if row.state == 2 {
@@ -425,6 +438,50 @@ impl App {
             });
         }
     }
+    fn details_panel(&mut self, ui: &mut Ui, index: usize) {
+        let Some(row) = self.rows.get_mut(index) else {
+            self.details = None;
+            return;
+        };
+        let destination = if row.path.as_os_str().is_empty() {
+            Path::new(&self.dir)
+                .join(category(&row.name))
+                .join(&row.name)
+        } else {
+            row.path.clone()
+        };
+        glass().show(ui,|ui|{
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui|{
+                label(ui,"File details");
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{
+                    if button(ui,"Back to downloads",false){self.details=None;}
+                });
+            });
+            ui.separator();
+            ui.label(RichText::new(&row.name).size(20.).strong());
+            hint(ui,&format!("{}   ·   {}   ·   {}",category(&row.name),row.size.map(review::size_label).unwrap_or_else(||"Unknown size".into()),match row.state{1=>"In progress",2=>"Saved",3=>"Unavailable",4=>"Checking",5=>"Skipped",7=>"Approval needed",_=>"Available"}));
+            ui.add_space(6.);
+            label(ui,"Source");
+            ui.label(format!("{}  ·  {}",if row.url.starts_with("https://"){"HTTPS"}else{"HTTP"},host(&row.url)));
+            if let Some(response)=&row.response{hint(ui,response);}
+            label(ui,"Destination");
+            ui.label(destination.display().to_string());
+            label(ui,"Status");
+            ui.label(&row.detail);
+            if row.state==1 {hint(ui,&format!("Received {}",review::size_label(row.progress.bytes.load(Ordering::Relaxed))));}
+            if let Some(target)=row.http_target.as_ref().filter(|_|row.state==7){
+                let target=target.clone();
+                Frame::new().fill(Color32::from_rgb(255,230,202)).corner_radius(12).inner_margin(12).show(ui,|ui|{
+                    ui.set_width(ui.available_width());
+                    ui.label(RichText::new("This server redirects to an unencrypted connection").color(ORANGE).strong());
+                    ui.label(format!("HTTP destination   ·   {}",host(&target)));
+                    ui.label(target.split(['?','#']).next().unwrap_or("").to_string());
+                    hint(ui,"The address and file can be read or changed in transit. This choice applies only to this file.");
+                });
+            }
+        });
+    }
     fn view(&mut self, ui: &mut Ui) {
         let area = ui.max_rect();
         let mut background = egui::Mesh::default();
@@ -443,17 +500,17 @@ impl App {
         ui.painter().add(egui::Shape::mesh(background));
         Frame::new().inner_margin(15).show(ui, |ui| {
             ui.set_min_size(ui.available_size());
-            self.header(ui);
+            if self.details.is_none(){self.header(ui);} else {ui.horizontal(|ui|{ui.label(RichText::new("doen444").size(25.).strong());hint(ui,"Downloads   /   Details");});}
             let height = ui.available_height() - 74.;
             ui.allocate_ui(Vec2::new(ui.available_width(), height), |ui| {
                 ui.set_max_height(height);
                 egui::ScrollArea::vertical()
-                    .id_salt("content")
+                    .id_salt(("content",self.details))
                     .max_height(height)
                     .auto_shrink([false, false])
                     .show(ui, |ui| match self.page {
                         Page::Add => self.editor(ui),
-                        Page::Queue => self.queue(ui),
+                        Page::Queue => if let Some(i)=self.details {self.details_panel(ui,i);}else{self.queue(ui)},
                         Page::Settings => self.settings(ui),
                     });
             });
@@ -461,8 +518,22 @@ impl App {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if self.page==Page::Settings && !self.busy && button(ui,"Exit doen444",false){self.exit(ui.ctx());}
+                        if let Some(i)=self.details {
+                            if let Some(plan)=&self.plan {
+                                let row=&mut self.rows[i];
+                                if row.state==7 && button(ui,"Check over HTTP",true) {
+                                    let target=row.http_target.clone().unwrap();
+                                    let ip=plan.ip;
+                                    let tx=self.tx.clone();
+                                    row.state=4;
+                                    row.detail="Checking approved HTTP destination…".into();
+                                    std::thread::spawn(move||{let _=tx.send(Event::Rechecked(i,review::probe(&target,ip)));});
+                                }
+                            }
+                        }
                         if !self.busy
-                            && self.page == Page::Queue
+                            && self.page == Page::Queue && self.details.is_none()
                             && button(ui, "Paste & check", true)
                         {
                             self.paste_and_check();
@@ -470,12 +541,13 @@ impl App {
                         if self.plan.is_some()
                             && self.rows.iter().any(|r| matches!(r.state, 0 | 6))
                             && !self.rows.iter().any(|r| r.state == 4)
-                            && button(ui, "Confirm download", true)
+                            && self.details.is_none() && button(ui, "Confirm download", true)
                         {
                             self.launch();
                         }
                         if self.busy
                             && !(self.plan.is_some() && self.rows.iter().any(|r| r.state == 4))
+                            && !(self.details.is_some() && self.plan.is_some())
                             && button(ui, if self.plan.is_some() { "Back" } else { "Stop" }, false)
                         {
                             self.stop();
@@ -484,16 +556,20 @@ impl App {
                             self.start();
                         }
                         ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                            let status = if self.plan.is_some() {
+                            let status = if self.details.is_some_and(|i|self.rows[i].state==7) {"HTTP is unencrypted. Only continue if you trust this source.".into()}else if self.plan.is_some() {
                                 let ready = self
                                     .rows
                                     .iter()
                                     .filter(|r| matches!(r.state, 0 | 6))
                                     .count();
                                 let skipped = self.rows.iter().filter(|r| r.state == 5).count();
-                                let failed = self.rows.iter().filter(|r| r.state == 3).count();
+                                let failed = self
+                                    .rows
+                                    .iter()
+                                    .filter(|r| matches!(r.state, 3 | 7))
+                                    .count();
                                 format!(
-                                    "{ready} ready  ·  {skipped} skipped  ·  {failed} unavailable"
+                                    "{ready} ready  ·  {skipped} skipped  ·  {failed} need attention"
                                 )
                             } else {
                                 self.status.clone()
@@ -514,8 +590,11 @@ impl App {
     }
 }
 impl eframe::App for App {
+    fn logic(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        self.background(ctx);
+        self.poll(ctx);
+    }
     fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) {
-        self.poll(ui.ctx());
         self.view(ui);
     }
 }
@@ -546,6 +625,20 @@ fn responsive_pages() {
             let mut output = ctx.run_ui(input, |ui| app.view(ui));
             output.textures_delta.clear();
             assert!(!output.shapes.is_empty());
+            if page == Page::Queue {
+                app.details = Some(0);
+                app.rows[0].redirect("http://cdn.example.org/a.jpg".into(), 302);
+                let mut detail = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size.into())),
+                        ..Default::default()
+                    },
+                    |ui| app.view(ui),
+                );
+                detail.textures_delta.clear();
+                assert!(!detail.shapes.is_empty());
+                app.details = None;
+            }
         }
     }
 }

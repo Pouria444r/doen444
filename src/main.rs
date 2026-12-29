@@ -5,6 +5,7 @@ mod inspect;
 mod network;
 mod reserve;
 mod review;
+mod tray;
 mod update_app;
 use dashboard::{Progress, PREVIOUS};
 use std::io::{Read, Write};
@@ -172,6 +173,17 @@ fn download(
                 response.status().as_u16(),
             )));
         }
+        if response
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.to_ascii_lowercase().starts_with("text/html"))
+            && category(&n) != "Other"
+        {
+            return Err(std::io::Error::other(
+                "The server returned a web page instead of the file",
+            ));
+        }
         let mut body = response.into_body().into_reader();
         let mut f = f;
         let mut bytes = 0u64;
@@ -327,6 +339,38 @@ mod tests {
         assert_eq!(name("https://site/Film%20One.mp4"), "Film One.mp4");
     }
     #[test]
+    fn close_keeps_pending_work_and_results() {
+        let ctx = egui::Context::default();
+        let mut app = App::new();
+        app.busy = true;
+        app.active = 1;
+        app.rows.push(Row::from_job(&review::Job {
+            url: "https://example.org/a.pdf".into(),
+            size: Some(1024),
+            keep_both: false,
+        }));
+        app.rows[0].state = 1;
+        let mut input = egui::RawInput::default();
+        input
+            .viewports
+            .get_mut(&egui::ViewportId::ROOT)
+            .unwrap()
+            .events
+            .push(egui::ViewportEvent::Close);
+        let mut out = ctx.run_ui(input, |ui| app.background(ui.ctx()));
+        out.textures_delta.clear();
+        let commands = &out.viewport_output[&egui::ViewportId::ROOT].commands;
+        assert!(commands.contains(&egui::ViewportCommand::CancelClose));
+        assert!(app.busy);
+        app.tx
+            .send(Event::Result(0, Ok(PathBuf::from("a.pdf"))))
+            .unwrap();
+        app.tx.send(Event::Finished).unwrap();
+        app.poll(&ctx);
+        assert_eq!(app.rows[0].state, 2);
+        assert!(!app.busy);
+    }
+    #[test]
     fn mixed_review_skips_existing_and_reports_404() {
         let dir = std::env::current_dir()
             .unwrap()
@@ -368,14 +412,21 @@ mod tests {
         .unwrap();
         server.join().unwrap();
         let outcomes = results.into_inner().unwrap();
-        assert_eq!(outcomes[0], Some(Ok(None)));
+        assert_eq!(outcomes[0], Some(Ok(review::Check::Existing)));
         assert!(outcomes[1]
             .as_ref()
             .unwrap()
             .as_ref()
             .unwrap_err()
             .contains("404"));
-        assert_eq!(outcomes[2], Some(Ok(Some(42))));
+        assert!(matches!(
+            outcomes[2],
+            Some(Ok(review::Check::Ready {
+                size: Some(42),
+                code: 200,
+                ..
+            }))
+        ));
         let mut app = App::new();
         app.rows = plan.jobs.iter().map(Row::from_job).collect();
         app.rows[0].state = 5;
@@ -601,8 +652,8 @@ enum Page {
 }
 enum Event {
     Review(Result<review::Plan, String>),
-    Checked(usize, Result<Option<u64>, String>),
-    Rechecked(usize, Result<Option<u64>, String>),
+    Checked(usize, Result<review::Check, String>),
+    Rechecked(usize, Result<review::Check, String>),
     Result(usize, Result<PathBuf, String>),
     Finished,
     Scan(String),
@@ -610,6 +661,11 @@ enum Event {
 }
 struct App {
     page: Page,
+    details: Option<usize>,
+    tray: Option<tray::Tray>,
+    hidden: bool,
+    exiting: bool,
+    active_count: usize,
     input: String,
     dir: String,
     scan_dir: String,
@@ -640,6 +696,11 @@ impl App {
             .to_string();
         Self {
             page: Page::Add,
+            details: None,
+            tray: None,
+            hidden: false,
+            exiting: false,
+            active_count: 0,
             input: String::new(),
             dir: dir.clone(),
             scan_dir: dir,
@@ -744,6 +805,7 @@ impl App {
                 }
             }
         }
+        self.details = None;
         self.begin("Checking links, destination and free space…");
         *PREVIOUS.lock().unwrap() = std::mem::take(&mut self.rows);
         self.rows = jobs
@@ -775,6 +837,7 @@ impl App {
             self.status = "Wait for the link check to finish".into();
             return;
         }
+        self.details = None;
         if self.plan.take().is_some() {
             self.rows = std::mem::take(&mut *PREVIOUS.lock().unwrap());
             self.page = Page::Add;
@@ -800,6 +863,7 @@ impl App {
         });
     }
     fn launch(&mut self) {
+        self.details = None;
         let Some(mut plan) = self.plan.take() else {
             return;
         };
@@ -836,12 +900,24 @@ impl App {
             self.stop();
             return;
         }
-        let failed = self
-            .rows
-            .drain(..)
-            .filter(|r| matches!(r.state, 3 | 5))
+        let mut checked = std::mem::take(&mut self.rows);
+        let mut metadata = std::collections::HashMap::new();
+        for row in &mut checked {
+            metadata.insert(row.url.clone(), row.response.take());
+        }
+        let failed = checked
+            .into_iter()
+            .filter(|r| matches!(r.state, 3 | 5 | 7))
             .collect::<Vec<_>>();
-        self.rows = plan.jobs.iter().map(Row::from_job).collect();
+        self.rows = plan
+            .jobs
+            .iter()
+            .map(|job| {
+                let mut row = Row::from_job(job);
+                row.response = metadata.remove(&job.url).flatten();
+                row
+            })
+            .collect();
         self.input.clear();
         let queue = plan
             .jobs
@@ -886,6 +962,62 @@ impl App {
             let _ = tx.send(Event::Finished);
         });
     }
+    fn exit(&mut self, ctx: &egui::Context) {
+        if self.busy
+            && ask(
+                "Exit doen444",
+                "Stop the current operation and exit? Unfinished downloads will be cancelled.",
+                0x124,
+            ) != 6
+        {
+            return;
+        }
+        self.exiting = true;
+        CANCEL.store(true, Ordering::Release);
+        if self.plan.is_some() {
+            self.plan = None;
+            self.finish("Review cancelled".into());
+        }
+        if !self.busy {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+    }
+    fn background(&mut self, ctx: &egui::Context) {
+        use egui::ViewportCommand as Command;
+        if self.exiting {
+            return;
+        }
+        if let Some(action) = self.tray.as_ref().and_then(tray::Tray::next) {
+            match action {
+                tray::Action::Open => {
+                    self.hidden = false;
+                    ctx.send_viewport_cmd(Command::Visible(true));
+                    ctx.send_viewport_cmd(Command::Minimized(false));
+                    ctx.send_viewport_cmd(Command::Focus);
+                }
+                tray::Action::Exit => {
+                    self.exit(ctx);
+                }
+            }
+        }
+        if ctx.input(|i| i.viewport().close_requested()) && !self.exiting {
+            ctx.send_viewport_cmd(Command::CancelClose);
+            if self.tray.as_ref().is_some_and(tray::Tray::available) {
+                ctx.send_viewport_cmd(Command::Visible(false));
+                self.hidden = true;
+            } else {
+                ctx.send_viewport_cmd(Command::Minimized(true));
+                self.status = "Minimized to the taskbar. Use Settings to exit.".into();
+            }
+        }
+        let count = self.rows.iter().filter(|row| row.state == 1).count();
+        if self.active_count != count {
+            self.active_count = count;
+            if let Some(tray) = self.tray.as_mut() {
+                tray.update(count);
+            }
+        }
+    }
     fn poll(&mut self, ctx: &egui::Context) {
         while let Ok(event) = self.rx.try_recv() {
             match event {
@@ -894,18 +1026,52 @@ impl App {
                         continue;
                     };
                     match result {
-                        Ok(size) => {
+                        Ok(review::Check::Ready {
+                            size,
+                            source,
+                            code,
+                            mime,
+                        }) => {
+                            row.response = Some(format!(
+                                "HTTP {code}  ·  {source}  ·  {}",
+                                if mime.is_empty() {
+                                    "Unknown type"
+                                } else {
+                                    &mime
+                                }
+                            ));
                             row.size = size;
-                            row.state = 6;
-                            row.detail = "A new copy will be saved.".into();
-                            if let Some(job) = self
+                            let Some(job) = self
                                 .plan
                                 .as_mut()
                                 .and_then(|p| p.jobs.iter_mut().find(|j| j.url == row.url))
-                            {
-                                job.size = size;
+                            else {
+                                continue;
+                            };
+                            job.size = size;
+                            if let Some(target) = row.http_target.take() {
+                                job.url = target;
+                                row.url = job.url.clone();
+                                row.name = name(&row.url);
+                                row.state = if review::existing(Path::new(&self.dir), &row.name) {
+                                    5
+                                } else {
+                                    0
+                                };
+                                row.detail = format!(
+                                    "HTTP · {} · Unencrypted connection approved",
+                                    dashboard::host(&row.url)
+                                );
+                                self.details = None;
+                            } else {
+                                row.state = 6;
+                                row.detail = "A new copy will be saved.".into();
                             }
                         }
+                        Ok(review::Check::HttpRedirect { target, code }) => {
+                            row.redirect(target, code)
+                        }
+                        Ok(review::Check::Existing) => row.state = 5,
                         Err(error) => {
                             row.state = 3;
                             row.detail = error;
@@ -915,20 +1081,37 @@ impl App {
                 Event::Checked(i, result) => {
                     let row = &mut self.rows[i];
                     match result {
-                        Ok(size) => {
+                        Ok(review::Check::HttpRedirect { target, code }) => {
+                            row.redirect(target, code)
+                        }
+                        Ok(review::Check::Existing) => {
+                            row.state = 5;
+                            row.detail = "Same name found. Skipped by default.".into();
+                        }
+                        Ok(review::Check::Ready {
+                            size,
+                            source,
+                            code,
+                            mime,
+                        }) => {
+                            row.response = Some(format!(
+                                "HTTP {code}  ·  {source}  ·  {}",
+                                if mime.is_empty() {
+                                    "Unknown type"
+                                } else {
+                                    &mime
+                                }
+                            ));
                             row.size = size;
                             row.state = 0;
-                            if review::existing(Path::new(&self.dir), &row.name)
-                                || PREVIOUS
-                                    .lock()
-                                    .unwrap()
-                                    .iter()
-                                    .any(|r| r.state == 2 && r.url == row.url)
+                            if PREVIOUS
+                                .lock()
+                                .unwrap()
+                                .iter()
+                                .any(|r| r.state == 2 && r.url == row.url)
                             {
-                                row.detail =
-                                    "Same name found. Skipped unless you choose Download again."
-                                        .into();
                                 row.state = 5;
+                                row.detail = "Already downloaded. Skipped by default.".into();
                             }
                         }
                         Err(error) => {
@@ -943,7 +1126,7 @@ impl App {
                         self.rows.append(&mut PREVIOUS.lock().unwrap());
                         self.finish("No available files. See the reason on each row.".into());
                     } else {
-                        self.status = "Choose Download again for any skipped files.".into();
+                        self.status = "Review the results and confirm available files.".into();
                         self.plan = Some(plan);
                     }
                 }
@@ -979,7 +1162,7 @@ impl App {
                     }
                     let failed = self.active - saved;
                     self.finish(format!("{saved} saved   ·   {failed} blocked or stopped"));
-                    if failed > 0 && !CANCEL.load(Ordering::Acquire) {
+                    if failed > 0 && !self.hidden && !CANCEL.load(Ordering::Acquire) {
                         ask(
                             "Download warning",
                             "Some files were blocked or failed. Select their rows for details.",
@@ -1009,6 +1192,7 @@ impl App {
                                     .spawn()
                                     .is_ok()
                                 {
+                                    self.exiting = true;
                                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                                     return;
                                 }
@@ -1021,6 +1205,10 @@ impl App {
                     }
                 }
             }
+        }
+        if self.exiting && !self.busy {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
         }
         if self.busy && (self.plan.is_none() || self.rows.iter().any(|r| r.state == 4)) {
             ctx.request_repaint_after(Duration::from_millis(250));
@@ -1035,6 +1223,9 @@ fn main() {
             ask("doen444", "Please use a standard Windows account.", 0x10);
             return;
         }
+    }
+    if tray::reopen() {
+        return;
     }
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -1052,7 +1243,9 @@ fn main() {
         options,
         Box::new(|cc| {
             dashboard::theme(&cc.egui_ctx);
-            Ok(Box::new(App::new()))
+            let mut app = App::new();
+            app.tray = tray::Tray::new(&cc.egui_ctx);
+            Ok(Box::new(app))
         }),
     ) {
         ask("doen444", &format!("Cannot start the interface. {e}"), 0x10);
